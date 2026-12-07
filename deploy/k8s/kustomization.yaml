@@ -12,5 +12,5 @@ resources:
 # build). Keep both values quoted: an unquoted all-digit sha would be read as a number.
 images:
   - name: ghcr.io/kevinle128/buzz-relay
-    newName: "docker.io/mbuzz/relay"
-    newTag: "vtc-mobile-261114-app-reply-to"
+    newName: "ghcr.io/kevinle128/buzz-relay"
+    newTag: "f560c71"
