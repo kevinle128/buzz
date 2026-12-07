@@ -50,36 +50,39 @@ Create it by hand from the old container (`docker inspect` or the Komodo stack e
 | `BUZZ_BIND_ADDR` | `0.0.0.0:3000` |
 | `BUZZ_HEALTH_PORT` | `8080` |
 | `BUZZ_GIT_REPO_PATH` | `/data/git` |
-| `BUZZ_AUTO_MIGRATE` | `false` (see "Database migrations") |
+| `BUZZ_AUTO_MIGRATE` | `true` (see "Database migrations") |
 | `BUZZ_S3_ENDPOINT`, `BUZZ_S3_BUCKET`, `BUZZ_S3_ACCESS_KEY`, `BUZZ_S3_SECRET_KEY`, `BUZZ_S3_ADDRESSING_STYLE` | copy from the old container. A host such as `minio` only resolves inside the old Docker network: use an address that the pod can reach. |
 | `BUZZ_RELAY_PRIVATE_KEY`, `BUZZ_GIT_HOOK_HMAC_SECRET` | must equal the old values |
 | `RELAY_URL`, `RELAY_OWNER_PUBKEY` | copy from the old container |
 | other `BUZZ_*` | copy every other key that the old container has |
 
-## Database migrations (before the first CI deploy)
+## Database migrations
 
-`BUZZ_AUTO_MIGRATE=false`, so the relay never changes the schema at start
-(`crates/buzz-relay/src/main.rs`, `buzz_auto_migrate_enabled`). The `main` image can need newer
-migrations than the 2026-11-14 database has. The operator applies them with `buzz-admin migrate`
-(`crates/buzz-admin/src/main.rs`, `Command::Migrate`), which is in the relay image. Argo CD starts the new
-relay as soon as the tag commit lands, so the migration must run before that commit:
+`BUZZ_AUTO_MIGRATE=true` (set in `buzz-env` on 2026-12-07): the relay applies pending migrations when it
+starts (`crates/buzz-relay/src/main.rs`, `buzz_auto_migrate_enabled`). A merge that adds a migration
+therefore changes the schema as soon as Argo CD starts the new pod.
 
-1. Back up the database: `$K exec postgres-0 -- pg_dump -U buzz -Fc buzz > buzz-before-migrate.dump`.
-2. Build the image only: run the workflow `Build and deploy relay to K3s` by hand with `deploy` off
-   (`gh workflow run deploy-relay-k8s.yml -f deploy=false`). Note the short commit `<sha>`.
-3. Run the migration with that image (it reads only `DATABASE_URL`):
+- Before you merge a change that adds a migration, back up the database:
+  `$K exec postgres-0 -- pg_dump -U buzz -Fc buzz > buzz-before-<change>.dump`.
+- Rollback of the relay image after a migration works only when the change is backward compatible
+  (`docs/database.md`, rule 5). If it is not, restore the dump.
+- A migration that fails stops the relay at start (CrashLoopBackOff, log line
+  `Failed to run database migrations`). Compare `_sqlx_migrations` (version, checksum) with the files in
+  `migrations/` before you change anything, and test a fix on a restored copy.
+- To run a migration by hand (for example with `BUZZ_AUTO_MIGRATE=false`), use `buzz-admin migrate`
+  (`crates/buzz-admin/src/main.rs`, `Command::Migrate`) from the relay image; it reads only `DATABASE_URL`:
 
-   ```sh
-   IMG=ghcr.io/kevinle128/buzz-relay:<sha>
-   $K run buzz-migrate --rm -i --restart=Never --image="$IMG" --overrides='{"spec":{"enableServiceLinks":false,"containers":[{"name":"buzz-migrate","image":"'"$IMG"'","command":["/usr/local/bin/buzz-admin","migrate"],"env":[{"name":"DATABASE_URL","valueFrom":{"secretKeyRef":{"name":"buzz-env","key":"DATABASE_URL"}}}]}]}}'
-   ```
+  ```sh
+  IMG=ghcr.io/kevinle128/buzz-relay:<sha>
+  $K run buzz-migrate --rm -i --restart=Never --image="$IMG" --overrides='{"spec":{"enableServiceLinks":false,"containers":[{"name":"buzz-migrate","image":"'"$IMG"'","command":["/usr/local/bin/buzz-admin","migrate"],"env":[{"name":"DATABASE_URL","valueFrom":{"secretKeyRef":{"name":"buzz-env","key":"DATABASE_URL"}}}]}]}}'
+  ```
 
-   It prints `Database migrations complete.`
-4. Run the workflow again with `deploy` on (or merge the next change). The tag commit then deploys the
-   new relay on a migrated database.
+  The workflow `Build and deploy relay to K3s` run by hand with `deploy` off
+  (`gh workflow run deploy-relay-k8s.yml -f deploy=false`) builds an image without deploying it.
 
-Rollback of the relay image after the migration: the old build runs on the new schema only when the
-change is backward compatible (`docs/database.md`, rule 5). If it is not, restore the dump.
+The first upgrade on 2026-12-07 failed once: the 2026-11-14 build had the two fork migrations as 56 and
+57, and commit d5f2e54ab later renamed them to 0089 and 0090 with the same content. The fix was to
+renumber those two rows in `_sqlx_migrations` (56 to 89, 57 to 90); the relay then applied 56 to 88.
 
 ## Cutover (Komodo to K3s)
 
