@@ -1,0 +1,94 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: git-data
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: relay
+  labels:
+    app: relay
+spec:
+  # One replica, Recreate and an RWO PVC state the single-writer intent. Recreate also
+  # frees the host ports before the new pod binds them.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: relay
+  template:
+    metadata:
+      labels:
+        app: relay
+    spec:
+      # Service links would inject variables such as REDIS_PORT=tcp://... that shadow settings.
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      # The image user is buzz (uid 1000); the git volume must belong to it.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: relay
+          image: ghcr.io/kevinle128/buzz-relay
+          # The first deploy uses the image that is imported into the node by hand.
+          imagePullPolicy: IfNotPresent
+          ports:
+            # Tailscale serve on the node proxies to these host ports (same node address
+            # as the Argo CD cluster), so nothing else can reach them.
+            - { name: http, containerPort: 3000, hostPort: 3080, hostIP: 100.88.18.71 }
+            - { name: health, containerPort: 8080, hostPort: 3081, hostIP: 100.88.18.71 }
+          # All relay settings and secrets (DATABASE_URL, REDIS_URL, BUZZ_*, S3 keys,
+          # relay key, RELAY_URL, RELAY_OWNER_PUBKEY) come from buzz-env.
+          envFrom:
+            - secretRef:
+                name: buzz-env
+          # The health listener (port 8080) binds only after Postgres and Redis are up
+          # (crates/buzz-relay/src/main.rs), so the startup probe waits for them.
+          startupProbe:
+            httpGet: { path: /_liveness, port: health }
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { path: /_readiness, port: health }
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /_liveness, port: health }
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+          volumeMounts:
+            - name: git-data
+              mountPath: /data/git
+      volumes:
+        - name: git-data
+          persistentVolumeClaim:
+            claimName: git-data
