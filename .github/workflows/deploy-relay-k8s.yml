@@ -1,0 +1,120 @@
+name: Build and deploy relay to K3s
+
+# Each push to main that changes the relay image builds it and pushes it to GHCR
+# with the short commit as tag. The deploy job then commits the image name and tag
+# to deploy/k8s/kustomization.yaml on main; Argo CD syncs the K3s cluster common-dev
+# from that file. The commit carries [skip ci], and deploy/k8s is not in the paths
+# filter, so it does not start another run.
+#
+# The paths below are the inputs of the root Dockerfile: the Rust workspace, the
+# embedded migrations, and the web bundles. docker.yml pushes a different image
+# (ghcr.io/block/buzz or GHCR_IMAGE) and does not touch the manifests.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - .github/workflows/deploy-relay-k8s.yml
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - crates/**
+      - examples/**
+      - migrations/**
+      - web/**
+      - admin-web/**
+      - previews/invite-video/**
+      - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - patches/**
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Commit the new image to the manifests after the build (turn off to only push the image)
+        type: boolean
+        default: true
+
+concurrency:
+  group: deploy-relay-k8s
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: Build relay image
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      revision: ${{ steps.rev.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: rev
+        run: echo "revision=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            BUZZ_SOURCE_SHA=${{ github.sha }}
+            BUZZ_BUILD_ID=${{ github.run_id }}
+            BUZZ_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/buzz-relay:${{ steps.rev.outputs.revision }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Commit image
+    needs: build
+    if: github.event_name == 'push' || inputs.deploy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      REVISION: ${{ needs.build.outputs.revision }}
+      IMAGE: ghcr.io/${{ github.repository_owner }}/buzz-relay
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Set the image in the manifests
+        run: |
+          set -euo pipefail
+          f=deploy/k8s/kustomization.yaml
+          sed -i -E "s|^( *newName: ).*|\1\"${IMAGE}\"|; s|^( *newTag: ).*|\1\"${REVISION}\"|" "$f"
+          test "$(grep -c "newName: \"${IMAGE}\"" "$f")" -eq 1
+          test "$(grep -c "newTag: \"${REVISION}\"" "$f")" -eq 1
+          if git diff --quiet; then
+            echo "image ${IMAGE}:${REVISION} is already in the manifests"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore(deploy): set relay image to ${IMAGE}:${REVISION} [skip ci]"
+          for _ in 1 2 3; do
+            git push origin HEAD:main && exit 0
+            git pull --rebase origin main
+          done
+          echo "could not push the image commit" >&2
+          exit 1
