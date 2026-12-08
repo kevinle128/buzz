@@ -1620,7 +1620,7 @@ impl BuzzClient {
     /// Verify that a Blossom media blob exists using BUD-01 `t=get` auth.
     pub async fn head_media(&self, input: &str) -> Result<(), CliError> {
         let url = media_url_from_input(&self.relay_url, input)?;
-        let client = reqwest::Client::builder()
+        let client = buzz_core::http::client_builder()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build()

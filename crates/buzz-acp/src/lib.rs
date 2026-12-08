@@ -3565,6 +3565,10 @@ async fn run_harness(
     // tasks. Unbounded because every producer is bounded: one open question
     // per in-flight turn, and one post result per question. A dropped event
     // would leave a question record that no turn owns.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "producers are bounded by in-flight turns, and a dropped event would leave a question record that no turn owns; see the comment above"
+    )]
     let (elicitation_tx, mut elicitation_rx) =
         mpsc::unbounded_channel::<acp::elicitation::ElicitationEvent>();
     // Posts questions and their notices as the agent; it also keeps the agent
