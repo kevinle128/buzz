@@ -153,7 +153,7 @@ impl Db {
 /// already existed. The caller must generate create/rotate credentials only
 /// after a successful claim.
 pub async fn claim_app_command_event(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     community_id: CommunityId,
     event: &Event,
 ) -> Result<bool> {
@@ -168,7 +168,7 @@ pub async fn claim_app_command_event(
 
 /// Insert a new App row on the caller's transaction.
 pub async fn create_app(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     community_id: CommunityId,
     params: CreateAppParams<'_>,
 ) -> Result<AppRecord> {
@@ -191,7 +191,7 @@ pub async fn create_app(
 
 /// Update public metadata of an existing App. `created_by` is not writable.
 pub async fn update_app(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     community_id: CommunityId,
     app_id: Uuid,
     params: UpdateAppParams<'_>,
@@ -213,7 +213,7 @@ pub async fn update_app(
 ///
 /// Does not write kind `39008` metadata.
 pub async fn rotate_app_secret(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     community_id: CommunityId,
     app_id: Uuid,
     secret_hash: &[u8],
@@ -230,7 +230,7 @@ pub async fn rotate_app_secret(
 
 /// Set App status to `active` or `disabled`.
 pub async fn set_app_status(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     community_id: CommunityId,
     app_id: Uuid,
     status: AppStatus,
@@ -250,7 +250,7 @@ pub async fn set_app_status(
 
 /// Next kind `39008` `created_at` for `app_id`: `max(now_seconds, head + 1)`.
 pub async fn next_app_metadata_created_at(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     community_id: CommunityId,
     relay_pubkey: &[u8],
     app_id: Uuid,
@@ -280,7 +280,7 @@ pub async fn next_app_metadata_created_at(
 /// Does not call [`crate::Db::replace_parameterized_event`] or
 /// `replace_addressable_event`.
 pub async fn replace_app_metadata(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     community_id: CommunityId,
     event: &Event,
 ) -> Result<(StoredEvent, bool)> {

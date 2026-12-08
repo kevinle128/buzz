@@ -3770,7 +3770,7 @@ mod tests {
                 let host = format!("observer-{}.test", uuid::Uuid::new_v4().simple());
                 let community = state
                     .db
-                    .ensure_configured_community(&host)
+                    .ensure_configured_community(buzz_db::Scope::Fleet, &host)
                     .await
                     .unwrap()
                     .id;
@@ -3781,14 +3781,17 @@ mod tests {
                 for keys in [&owner, &agent, &viewer] {
                     state
                         .db
-                        .ensure_user(community, keys.public_key().as_bytes())
+                        .ensure_user(
+                            buzz_db::Scope::Home(community),
+                            keys.public_key().as_bytes(),
+                        )
                         .await
                         .unwrap();
                 }
                 state
                     .db
                     .set_agent_owner(
-                        community,
+                        buzz_db::Scope::Home(community),
                         agent.public_key().as_bytes(),
                         owner.public_key().as_bytes(),
                     )
@@ -3797,7 +3800,7 @@ mod tests {
                 let channel = state
                     .db
                     .create_channel(
-                        community,
+                        buzz_db::Scope::Home(community),
                         "observer",
                         buzz_core::channel::ChannelType::Stream,
                         buzz_core::channel::ChannelVisibility::Open,
@@ -3811,8 +3814,7 @@ mod tests {
                     state
                         .db
                         .add_member(
-                            community,
-                            channel.id,
+                            buzz_db::Scope::Channel(community, channel.id),
                             keys.public_key().as_bytes(),
                             buzz_core::channel::MemberRole::Member,
                             Some(owner.public_key().as_bytes()),
@@ -3836,12 +3838,12 @@ mod tests {
                 .unwrap();
                 state
                     .db
-                    .insert_event(community, &profile, None)
+                    .insert_event(buzz_db::Scope::Home(community), &profile)
                     .await
                     .unwrap();
                 state
                     .db
-                    .insert_event(community, &policy, None)
+                    .insert_event(buzz_db::Scope::Home(community), &policy)
                     .await
                     .unwrap();
                 let encrypted = buzz_core::observer::encrypt_observer_payload(
@@ -3868,7 +3870,7 @@ mod tests {
                 assert!(
                     state
                         .db
-                        .get_event_by_id(community, event.id.as_bytes())
+                        .get_event_by_id(buzz_db::Scope::Community(community), event.id.as_bytes())
                         .await
                         .unwrap()
                         .is_none(),
@@ -3886,7 +3888,7 @@ mod tests {
                         .tags([nostr::Tag::parse(["d", &agent.public_key().to_hex()]).unwrap()])
                         .custom_created_at(nostr::Timestamp::from(policy.created_at.as_secs()+index as u64+1))
                         .sign_with_keys(&owner).unwrap();
-                    state.db.insert_event(community,&saved,None).await.unwrap();
+                    state.db.insert_event(buzz_db::Scope::Home(community), &saved).await.unwrap();
                     let frame = ok_frame(&state,&tenant,&agent,event.clone()).await;
                     let ack:serde_json::Value = serde_json::from_str(&frame).unwrap();
                     assert_eq!(ack[2],expected,"current signed policy must determine audience: {frame}");
@@ -3894,7 +3896,7 @@ mod tests {
                 let other_host = format!("observer-other-{}.test", uuid::Uuid::new_v4().simple());
                 let other_community = state
                     .db
-                    .ensure_configured_community(&other_host)
+                    .ensure_configured_community(buzz_db::Scope::Fleet, &other_host)
                     .await
                     .unwrap()
                     .id;
@@ -3908,8 +3910,7 @@ mod tests {
                 state
                     .db
                     .remove_member(
-                        community,
-                        channel.id,
+                        buzz_db::Scope::Channel(community, channel.id),
                         agent.public_key().as_bytes(),
                         owner.public_key().as_bytes(),
                     )
@@ -3921,8 +3922,7 @@ mod tests {
                 state
                     .db
                     .add_member(
-                        community,
-                        channel.id,
+                        buzz_db::Scope::Channel(community, channel.id),
                         agent.public_key().as_bytes(),
                         buzz_core::channel::MemberRole::Member,
                         Some(owner.public_key().as_bytes()),
@@ -3932,8 +3932,7 @@ mod tests {
                 state
                     .db
                     .remove_member(
-                        community,
-                        channel.id,
+                        buzz_db::Scope::Channel(community, channel.id),
                         viewer.public_key().as_bytes(),
                         owner.public_key().as_bytes(),
                     )

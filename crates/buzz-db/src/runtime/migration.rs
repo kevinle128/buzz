@@ -633,7 +633,10 @@ mod postgres_tests {
                 .unwrap_or_else(|| panic!("migration {version} is embedded"))
         };
 
-        assert_eq!(&*by_version(89).description, "workflow run route idempotency");
+        assert_eq!(
+            &*by_version(89).description,
+            "workflow run route idempotency"
+        );
         assert!(by_version(89)
             .sql
             .as_str()
@@ -643,7 +646,10 @@ mod postgres_tests {
 
         assert_eq!(&*by_version(9088).description, "drop app write fences");
         assert_eq!(&*by_version(9089).description, "retire created at floor");
-        assert_eq!(&*by_version(9090).description, "retire community write fence");
+        assert_eq!(
+            &*by_version(9090).description,
+            "retire community write fence"
+        );
 
         // Every other version is upstream's, contiguous from 1 to 117.
         let upstream: Vec<i64> = migrations

@@ -8483,13 +8483,13 @@ mod tests {
             for key in [&owner, &agent, &stranger] {
                 state
                     .db
-                    .ensure_user(community, key)
+                    .ensure_user(buzz_db::Scope::Home(community), key)
                     .await
                     .expect("ensure user");
             }
             state
                 .db
-                .set_agent_owner_for_authorization(community, &agent, &owner)
+                .set_agent_owner_for_authorization(buzz_db::Scope::Home(community), &agent, &owner)
                 .await
                 .expect("link agent owner");
             let open_dm = |members: [&[u8; 32]; 2]| {
@@ -8499,7 +8499,13 @@ mod tests {
                     let refs: Vec<&[u8]> = members.iter().map(|k| k.as_slice()).collect();
                     state
                         .db
-                        .open_dm(community, &refs, refs[0])
+                        .open_dm(
+                            buzz_db::Scope::Home(community),
+                            &refs,
+                            refs[0],
+                            false,
+                            &|_: &str, _: &[u8]| Ok(()),
+                        )
                         .await
                         .expect("open dm")
                         .0

@@ -322,13 +322,12 @@ mod postgres_tests {
             crate::workflow::postgres_tests::make_workflow_in(&pool, community_a).await;
         let owner = Keys::generate();
         let owner_bytes = owner.public_key().to_bytes();
-        db.ensure_user(community_b, &owner_bytes)
+        db.ensure_user(crate::Scope::Home(community_b), &owner_bytes)
             .await
             .expect("ensure owner in community B");
         let shared_channel_id = Uuid::new_v4();
         db.create_channel_with_id(
-            community_b,
-            shared_channel_id,
+            crate::Scope::Channel(community_b, shared_channel_id),
             "only-in-b",
             crate::channel::ChannelType::Stream,
             crate::channel::ChannelVisibility::Open,

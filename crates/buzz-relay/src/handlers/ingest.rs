@@ -1007,7 +1007,7 @@ pub(crate) async fn agent_owner_cached(
     }
     let owner = state
         .db
-        .get_agent_channel_policy(community_id, pubkey_bytes)
+        .get_agent_channel_policy(buzz_db::Scope::Home(community_id), pubkey_bytes)
         .await?
         .and_then(|(_, owner)| owner);
     if let Some(owner) = &owner {
@@ -1072,7 +1072,7 @@ pub(crate) async fn agent_dm_write_allowed(
     };
     let members: Vec<Vec<u8>> = state
         .db
-        .get_members_for_event_write(community_id, ch_id)
+        .get_members_for_event_write(buzz_db::Scope::Channel(community_id, ch_id))
         .await?
         .into_iter()
         .map(|m| m.pubkey)
@@ -1155,7 +1155,15 @@ pub(crate) async fn check_channel_membership(
         return Err(IngestError::Rejected(MEMBERS_ONLY_POSTING.to_string()));
     }
     if write == ChannelWrite::Post {
-        check_agent_dm_write(community_id, state, ch_id, pubkey_bytes, channel).await?;
+        check_agent_dm_write(community_id, state, ch_id, pubkey_bytes, channel)
+            .await
+            .map_err(|e| {
+                if e == AGENT_DM_REFUSED {
+                    IngestError::Rejected(e)
+                } else {
+                    IngestError::Internal(e)
+                }
+            })?;
     }
     Ok(())
 }
@@ -7750,7 +7758,7 @@ mod postgres_tests {
         let host = format!("agent-dm-{}.test", Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(buzz_db::Scope::Fleet, &host)
             .await
             .expect("community")
             .id;
@@ -7763,14 +7771,17 @@ mod postgres_tests {
         for keys in [&owner, &agent, &stranger] {
             state
                 .db
-                .ensure_user(community, keys.public_key().as_bytes())
+                .ensure_user(
+                    buzz_db::Scope::Home(community),
+                    keys.public_key().as_bytes(),
+                )
                 .await
                 .expect("ensure user");
         }
         assert!(state
             .db
             .set_agent_owner_for_authorization(
-                community,
+                buzz_db::Scope::Home(community),
                 agent.public_key().as_bytes(),
                 owner.public_key().as_bytes(),
             )
@@ -7791,7 +7802,13 @@ mod postgres_tests {
             let pubkeys: Vec<&[u8]> = owned.iter().map(|b| b.as_slice()).collect();
             self.state
                 .db
-                .open_dm(self.tenant.community(), &pubkeys, pubkeys[0])
+                .open_dm(
+                    buzz_db::Scope::Home(self.tenant.community()),
+                    &pubkeys,
+                    pubkeys[0],
+                    false,
+                    &|_: &str, _: &[u8]| Ok(()),
+                )
                 .await
                 .expect("open dm")
                 .0
@@ -7845,7 +7862,7 @@ mod postgres_tests {
         let late_bytes = late.public_key().to_bytes();
         f.state
             .db
-            .ensure_user(community, &late_bytes)
+            .ensure_user(buzz_db::Scope::Home(community), &late_bytes)
             .await
             .expect("ensure user");
 
@@ -7858,7 +7875,7 @@ mod postgres_tests {
         f.state
             .db
             .set_agent_owner_for_authorization(
-                community,
+                buzz_db::Scope::Home(community),
                 &late_bytes,
                 f.owner.public_key().as_bytes(),
             )

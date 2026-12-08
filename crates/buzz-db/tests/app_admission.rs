@@ -10,7 +10,7 @@ use buzz_db::app_admission::{
     AppRouteSnapshot, BeginAppAdmission,
 };
 use buzz_db::channel::{ChannelType, ChannelVisibility};
-use buzz_db::{Db, DbError};
+use buzz_db::{Db, DbConfig, DbError, Scope, WriteScope};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
@@ -33,7 +33,14 @@ async fn setup() -> (Db, PgPool) {
         .connect(&database_url())
         .await
         .expect("connect to test DB");
-    let db = Db::from_pool(pool.clone());
+    let db = Db::new(&DbConfig {
+        database_url: database_url(),
+        max_connections: 5,
+        min_connections: 0,
+        ..DbConfig::default()
+    })
+    .await
+    .expect("connect db");
     db.migrate().await.expect("apply migrations");
     (db, pool)
 }
@@ -53,7 +60,7 @@ async fn make_community(pool: &PgPool) -> CommunityId {
 async fn make_app(db: &Db, community: CommunityId) -> Uuid {
     let app_id = Uuid::new_v4();
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(WriteScope::Community(community))
         .await
         .expect("begin create app");
     create_app(
@@ -76,7 +83,7 @@ async fn make_app(db: &Db, community: CommunityId) -> Uuid {
 
 async fn make_channel(db: &Db, community: CommunityId, creator: &[u8]) -> Uuid {
     db.create_channel(
-        community,
+        Scope::Home(community),
         &format!("dest-{}", Uuid::new_v4().simple()),
         ChannelType::Stream,
         ChannelVisibility::Open,
@@ -419,14 +426,14 @@ async fn live_channel_lookup_heads_and_named_members() {
     let member = Keys::generate();
     let owner_bytes = owner.public_key().to_bytes();
     let member_bytes = member.public_key().to_bytes();
-    db.ensure_user(community, owner_bytes.as_slice())
+    db.ensure_user(Scope::Home(community), owner_bytes.as_slice())
         .await
         .expect("ensure owner");
-    db.ensure_user(community, member_bytes.as_slice())
+    db.ensure_user(Scope::Home(community), member_bytes.as_slice())
         .await
         .expect("ensure member");
     db.update_user_profile(
-        community,
+        Scope::Home(community),
         member_bytes.as_slice(),
         Some("Archon"),
         None,
@@ -438,8 +445,7 @@ async fn live_channel_lookup_heads_and_named_members() {
 
     let live_id = make_channel(&db, community, owner_bytes.as_slice()).await;
     db.add_member(
-        community,
-        live_id,
+        Scope::Channel(community, live_id),
         member_bytes.as_slice(),
         buzz_db::channel::MemberRole::Member,
         Some(owner_bytes.as_slice()),
@@ -465,11 +471,11 @@ async fn live_channel_lookup_heads_and_named_members() {
 
     let foreign_id = make_channel(&db, other, owner_bytes.as_slice()).await;
     let repo = repo_event(&owner, "harness-service");
-    db.insert_event(community, &repo, None)
+    db.insert_event(Scope::Home(community), &repo)
         .await
         .expect("insert repo head");
     let foreign_repo = repo_event(&owner, "other-community");
-    db.insert_event(other, &foreign_repo, None)
+    db.insert_event(Scope::Home(other), &foreign_repo)
         .await
         .expect("insert foreign head");
 
@@ -649,7 +655,7 @@ async fn failed_delivery_insert_rolls_back_event() {
         .await
         .expect_err("duplicate delivery id must fail the final insert");
     assert!(
-        matches!(err, DbError::Sqlx(_)) || err.to_string().contains("duplicate"),
+        matches!(err, DbError::Conflict(_)) || err.to_string().contains("duplicate"),
         "unexpected delivery-insert error: {err:?}"
     );
     assert_eq!(delivery_count(&pool, community, app_id, &key).await, 0);

@@ -87,7 +87,7 @@ async fn migration_schema_floor_retirement_cleans_child_copies_idempotently() {
     assert_eq!(floor_objects(&pool).await, (0, 0));
     let mut tx = pool.begin().await.expect("begin idempotence check");
     sqlx::raw_sql(include_str!(
-        "../../../../../migrations/0089_retire_created_at_floor.sql"
+        "../../../../../migrations/9089_retire_created_at_floor.sql"
     ))
     .execute(&mut *tx)
     .await

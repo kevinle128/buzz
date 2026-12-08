@@ -475,6 +475,11 @@ pub(super) fn configured_storage() -> Result<MediaStorage> {
     Ok(MediaStorage::new(&buzz_media::MediaConfig {
         s3_endpoint: crate::required_env("BUZZ_S3_ENDPOINT")?,
         s3_bucket: crate::required_env("BUZZ_S3_BUCKET")?,
+        s3_prefix: match std::env::var("BUZZ_S3_PREFIX") {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => String::new(),
+            Err(_) => anyhow::bail!("BUZZ_S3_PREFIX must be valid Unicode"),
+        },
         s3_access_key,
         s3_secret_key,
         s3_region: crate::s3_region_from_env(),

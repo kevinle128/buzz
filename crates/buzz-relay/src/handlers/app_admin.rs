@@ -46,7 +46,7 @@ pub(crate) async fn handle_app_admin(
 
     let mut tx = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
         .await
         .map_err(|err| IngestError::Internal(format!("error: begin transaction: {err}")))?;
     let claimed = claim_app_command_event(&mut tx, tenant.community(), event)
@@ -124,7 +124,10 @@ async fn authorize_app_admin(
 ) -> Result<(), IngestError> {
     let restriction = state
         .db
-        .moderation_restriction_state(tenant.community(), event.pubkey.as_bytes())
+        .moderation_restriction_state(
+            buzz_db::Scope::Home(tenant.community()),
+            event.pubkey.as_bytes(),
+        )
         .await
         .map_err(|err| {
             IngestError::Internal(format!("error: checking restriction state: {err}"))
@@ -138,7 +141,7 @@ async fn authorize_app_admin(
     let sender_hex = event.pubkey.to_hex();
     let member = state
         .db
-        .get_relay_member(tenant.community(), &sender_hex)
+        .get_relay_member(buzz_db::Scope::Home(tenant.community()), &sender_hex)
         .await
         .map_err(|err| IngestError::Internal(format!("error: looking up relay member: {err}")))?;
     match member.as_ref().map(|row| row.role.as_str()) {
@@ -154,7 +157,7 @@ async fn execute_claimed_command(
     state: &AppState,
     event: &Event,
     command: AppAdminCommand,
-    tx: &mut buzz_db::AdmittedTx,
+    tx: &mut buzz_db::CommunityTx,
 ) -> Result<CommandOutcome, IngestError> {
     let community = tenant.community();
     match command {
@@ -271,7 +274,7 @@ async fn require_existing_app(
 }
 
 async fn publish_app_metadata(
-    tx: &mut buzz_db::AdmittedTx,
+    tx: &mut buzz_db::CommunityTx,
     state: &AppState,
     app: &AppRecord,
 ) -> Result<StoredEvent, IngestError> {
@@ -418,7 +421,7 @@ mod postgres_tests {
             db.migrate().await.expect("migrate");
         }
         let record = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(buzz_db::Scope::Fleet, &host)
             .await
             .expect("ensure community");
         let tenant = TenantContext::resolved(record.id, host);
@@ -429,9 +432,9 @@ mod postgres_tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -456,7 +459,7 @@ mod postgres_tests {
         state
             .db
             .add_relay_member(
-                tenant.community(),
+                buzz_db::Scope::Home(tenant.community()),
                 &keys.public_key().to_hex(),
                 role,
                 None,
@@ -566,7 +569,7 @@ mod postgres_tests {
         q.limit = Some(10);
         state
             .db
-            .query_events(&q)
+            .query_events(q.scope(), &q)
             .await
             .expect("query metadata")
             .into_iter()
@@ -640,6 +643,7 @@ mod postgres_tests {
             }
             IngestError::Internal(message) => panic!("internal error: {message}"),
             IngestError::Ban { .. } => panic!("member must be rejected, not refused as banned"),
+            IngestError::NipFiDenied(_) => panic!("member must be rejected, not NIP-FI denied"),
         }
         let apps = state
             .db

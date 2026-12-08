@@ -2585,7 +2585,10 @@ pub(crate) mod postgres_tests {
     /// Insert a workflow whose tenant is `community`'s channel. Returns the
     /// workflow id and the owning community for callers that want to assert
     /// the resolved tenant.
-    pub(crate) async fn make_workflow_in(pool: &PgPool, community: CommunityId) -> (Uuid, CommunityId) {
+    pub(crate) async fn make_workflow_in(
+        pool: &PgPool,
+        community: CommunityId,
+    ) -> (Uuid, CommunityId) {
         let owner = vec![0xa1; 32];
         ensure_user(pool, community, &owner)
             .await

@@ -8,7 +8,7 @@ use buzz_db::app::{
     claim_app_command_event, create_app, next_app_metadata_created_at, replace_app_metadata,
     rotate_app_secret, set_app_status, update_app, CreateAppParams, UpdateAppParams,
 };
-use buzz_db::{Db, DbError};
+use buzz_db::{Db, DbConfig, DbError, WriteScope};
 use chrono::{DateTime, Utc};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use sha2::{Digest, Sha256};
@@ -36,7 +36,14 @@ async fn setup() -> (Db, PgPool) {
         .connect(&database_url())
         .await
         .expect("connect to test DB");
-    let db = Db::from_pool(pool.clone());
+    let db = Db::new(&DbConfig {
+        database_url: database_url(),
+        max_connections: 5,
+        min_connections: 0,
+        ..DbConfig::default()
+    })
+    .await
+    .expect("connect db");
     db.migrate().await.expect("apply migrations");
     (db, pool)
 }
@@ -230,7 +237,7 @@ async fn delivery_ledger_enforces_outcome_shape_and_immutability() {
     let created_by = pubkey_bytes(&admin);
 
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(WriteScope::Community(community))
         .await
         .expect("begin");
     create_app(
@@ -333,7 +340,7 @@ async fn tenant_isolation_keeps_same_app_uuid_independent() {
 
     for (community, created_by, name) in [(a, creator_a, "Alpha"), (b, creator_b, "Beta")] {
         let mut tx = db
-            .begin_event_write_transaction(community)
+            .begin_event_write_transaction(WriteScope::Community(community))
             .await
             .expect("begin");
         create_app(
@@ -388,7 +395,7 @@ async fn create_update_clear_enable_disable_and_created_by_are_stable() {
     let created_by = pubkey_bytes(&admin);
 
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(WriteScope::Community(community))
         .await
         .expect("begin create");
     assert!(
@@ -449,7 +456,7 @@ async fn create_update_clear_enable_disable_and_created_by_are_stable() {
         ),
     );
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(WriteScope::Community(community))
         .await
         .expect("begin update");
     assert!(claim_app_command_event(&mut tx, community, &update_cmd)
@@ -491,7 +498,7 @@ async fn create_update_clear_enable_disable_and_created_by_are_stable() {
         &format!(r#"{{"action":"disable","app_id":"{app_id}"}}"#),
     );
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(WriteScope::Community(community))
         .await
         .expect("begin disable");
     assert!(claim_app_command_event(&mut tx, community, &disable_cmd)
@@ -520,7 +527,7 @@ async fn create_update_clear_enable_disable_and_created_by_are_stable() {
         &format!(r#"{{"action":"enable","app_id":"{app_id}"}}"#),
     );
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(WriteScope::Community(community))
         .await
         .expect("begin enable");
     assert!(claim_app_command_event(&mut tx, community, &enable_cmd)
@@ -559,7 +566,7 @@ async fn rotate_updates_hash_and_private_timestamp_without_metadata_replacement(
     let create_cmd = command_event(&admin, r#"{"action":"create","name":"RotateMe"}"#);
 
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(WriteScope::Community(community))
         .await
         .expect("begin create");
     assert!(claim_app_command_event(&mut tx, community, &create_cmd)
@@ -605,7 +612,7 @@ async fn rotate_updates_hash_and_private_timestamp_without_metadata_replacement(
         &format!(r#"{{"action":"rotate_secret","app_id":"{app_id}"}}"#),
     );
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(WriteScope::Community(community))
         .await
         .expect("begin rotate");
     assert!(claim_app_command_event(&mut tx, community, &rotate_cmd)
@@ -640,7 +647,7 @@ async fn secret_hash_only_storage_never_persists_raw_secret() {
     let hash = secret_hash(&RAW_SECRET);
 
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(WriteScope::Community(community))
         .await
         .expect("begin");
     create_app(
@@ -691,7 +698,7 @@ async fn missing_app_mutations_return_not_found() {
         .is_none());
 
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(WriteScope::Community(community))
         .await
         .expect("begin");
     let err = update_app(
@@ -727,7 +734,7 @@ async fn duplicate_command_claim_is_a_no_op() {
     let hash = secret_hash(&RAW_SECRET);
 
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(WriteScope::Community(community))
         .await
         .expect("begin first");
     assert!(claim_app_command_event(&mut tx, community, &command)
@@ -750,7 +757,7 @@ async fn duplicate_command_claim_is_a_no_op() {
     tx.commit().await.expect("commit first");
 
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(WriteScope::Community(community))
         .await
         .expect("begin duplicate");
     assert!(
@@ -783,7 +790,7 @@ async fn metadata_changing_transaction_rolls_back_command_app_and_head() {
     let hash = secret_hash(&RAW_SECRET);
 
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(WriteScope::Community(community))
         .await
         .expect("begin");
     assert!(claim_app_command_event(&mut tx, community, &command)
@@ -836,7 +843,7 @@ async fn independent_app_metadata_heads_and_same_second_updates_are_monotonic() 
     let created_by = pubkey_bytes(&admin);
 
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(WriteScope::Community(community))
         .await
         .expect("begin");
     for (id, name) in [(first_id, "One"), (second_id, "Two")] {
@@ -864,7 +871,7 @@ async fn independent_app_metadata_heads_and_same_second_updates_are_monotonic() 
     assert_eq!(live_metadata_count(&pool, community, second_id).await, 1);
 
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(WriteScope::Community(community))
         .await
         .expect("begin rapid updates");
     let first_ts = next_app_metadata_created_at(
@@ -938,7 +945,7 @@ async fn same_second_nip33_tie_keeps_lexicographically_lower_event_id() {
     let created_at = Utc::now().timestamp().max(1) as u64;
 
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(WriteScope::Community(community))
         .await
         .expect("begin");
     create_app(

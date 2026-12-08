@@ -4180,6 +4180,7 @@ mod postgres_tests {
                 s3_access_key: "test".to_string(),
                 s3_secret_key: "test".to_string(),
                 s3_bucket: "test".to_string(),
+                s3_prefix: String::new(),
                 s3_region: "us-east-1".to_string(),
                 s3_addressing_style: buzz_media::S3AddressingStyle::Path,
                 max_image_bytes: 1,

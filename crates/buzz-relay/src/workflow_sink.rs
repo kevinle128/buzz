@@ -330,6 +330,7 @@ impl ActionSink for RelayActionSink {
                 may_direct_agents,
                 &hex::encode(author),
                 None,
+                None,
             )
             .await
         })
@@ -2099,6 +2100,7 @@ mod postgres_tests {
                 true,
                 &author_hex,
                 Some(&parent_event.id.to_hex()),
+                None,
             )
             .await
             .expect("send reply")
@@ -2140,6 +2142,7 @@ mod postgres_tests {
         let community = match state
             .db
             .create_community_with_owner(
+                buzz_db::Scope::Fleet,
                 &host,
                 &owner.public_key().to_hex(),
                 &nostr::Keys::generate(),
@@ -2154,14 +2157,17 @@ mod postgres_tests {
         for keys in [&owner, &agent, &stranger] {
             state
                 .db
-                .ensure_user(community, &keys.public_key().to_bytes())
+                .ensure_user(
+                    buzz_db::Scope::Home(community),
+                    &keys.public_key().to_bytes(),
+                )
                 .await
                 .expect("ensure user");
         }
         state
             .db
             .set_agent_owner_for_authorization(
-                community,
+                buzz_db::Scope::Home(community),
                 &agent.public_key().to_bytes(),
                 &owner.public_key().to_bytes(),
             )
@@ -2174,7 +2180,13 @@ mod postgres_tests {
                 let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
                 state
                     .db
-                    .open_dm(community, &refs, refs[0])
+                    .open_dm(
+                        buzz_db::Scope::Home(community),
+                        &refs,
+                        refs[0],
+                        false,
+                        &|_: &str, _: &[u8]| Ok(()),
+                    )
                     .await
                     .expect("open dm")
                     .0

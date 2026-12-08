@@ -8,12 +8,14 @@
 //!   --test e2e_workflow_project_channel_routing -- --ignored
 //! ```
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use buzz_db::channel::{ChannelType, ChannelVisibility};
-use buzz_db::{CreateCommunityWithOwnerResult, Db};
+use buzz_db::{CreateCommunityWithOwnerResult, Db, Scope};
 use buzz_test_client::BuzzTestClient;
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use reqwest::StatusCode;
@@ -424,19 +426,23 @@ async fn create_foreign_channel(pool: &sqlx::PgPool, channel_id: Uuid, keys: &Ke
     let host = format!("foreign-{}.example.test", Uuid::new_v4());
     let owner = Keys::generate();
     let created = db
-        .create_community_with_owner(&host, &owner.public_key().to_hex(), &Keys::generate())
+        .create_community_with_owner(
+            Scope::Fleet,
+            &host,
+            &owner.public_key().to_hex(),
+            &Keys::generate(),
+        )
         .await
         .unwrap_or_else(|e| panic!("create foreign community: {e}"));
     let community_id = match created.outcome {
         CreateCommunityWithOwnerResult::Created(record) => record.id,
         other => panic!("expected Created foreign community, got {other:?}"),
     };
-    db.ensure_user(community_id, &pubkey_bytes(keys))
+    db.ensure_user(Scope::Home(community_id), &pubkey_bytes(keys))
         .await
         .unwrap_or_else(|e| panic!("ensure foreign user: {e}"));
     db.create_channel_with_id(
-        community_id,
-        channel_id,
+        Scope::Channel(community_id, channel_id),
         &unique("foreign"),
         ChannelType::Stream,
         ChannelVisibility::Open,

@@ -98,6 +98,7 @@ async fn historical_claim_protects_shared_file_and_bad_claim_aborts_before_delet
         let media = MediaStorage::new(&buzz_media::MediaConfig {
             s3_endpoint: endpoint,
             s3_bucket: "test".into(),
+            s3_prefix: String::new(),
             s3_access_key: "test".into(),
             s3_secret_key: "test".into(),
             s3_region: "us-east-1".into(),
