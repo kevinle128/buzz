@@ -378,7 +378,7 @@ fn lint_reports_planted_violations_and_honors_each_cutoff() {
     const GATEWAY: &str = "crates/buzz-push-gateway/migrations";
     const FOREIGN_KEY: &str = "ALTER TABLE push_gateway_delegations ADD COLUMN planted UUID \
          REFERENCES push_gateway_installations (id);";
-    let cases: [(&str, Plant, Expected); 18] = [
+    let cases: [(&str, Plant, Expected); 19] = [
         ("unchanged", |_| {}, None),
         (
             "function in 0104 is exempt",
@@ -477,6 +477,11 @@ fn lint_reports_planted_violations_and_honors_each_cutoff() {
             "duplicate migration version",
             |f| f.write("migrations/0105_duplicate.sql", LOCK),
             Some(("migrations/0105_", "expected version 106")),
+        ),
+        (
+            "a migration in the fork block needs no contiguous version",
+            |f| f.write("migrations/9500_fork_block.sql", LOCK),
+            None,
         ),
         (
             "gap in gateway migration versions",

@@ -46,6 +46,13 @@ const RELAY_MIGRATIONS: &str = "migrations";
 /// rules as the relay's, with their own exemption cutoffs.
 const GATEWAY_MIGRATIONS: &str = "crates/buzz-push-gateway/migrations";
 
+/// First version of the fork's own migration block. Fork databases hold two
+/// fork migrations under versions 89 and 90, which upstream later gave to
+/// other migrations, so those upstream migrations moved to 9089 and 9090.
+/// Versions from here on sort after upstream's and are not part of the
+/// contiguous 1..N run.
+const FORK_MIGRATION_BLOCK_START: i64 = 9000;
+
 /// The last relay migration that predates Rule 6 (`lock_timeout`).
 const RELAY_LAST_WITHOUT_LOCK_TIMEOUT: i64 = 66;
 /// The last gateway migration that predates Rule 6 (`lock_timeout`).
@@ -149,7 +156,11 @@ fn load_migrations(repo_root: &Path, dir: &str, violations: &mut Vec<String>) ->
     }
     migrations.sort_by_key(|migration| migration.version);
     if let Some((expected, migration)) = (1..)
-        .zip(&migrations)
+        .zip(
+            migrations
+                .iter()
+                .filter(|migration| migration.version < FORK_MIGRATION_BLOCK_START),
+        )
         .find(|(expected, migration)| migration.version != *expected)
     {
         violations.push(format!(

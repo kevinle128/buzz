@@ -392,11 +392,29 @@ pub(crate) fn migration_data_writes(sql: &str) -> Vec<(usize, String)> {
     found
 }
 
+/// Fork-only desired-state files, as paths under `schema/`. They declare the
+/// guards and foreign keys of tables that only the fork has, in databases that
+/// already apply them through immutable fork migrations. Upstream's rules
+/// still hold for every other file.
+const FORK_SCHEMA_FILES: &[&str] = &[
+    "functions/prevent_app_callback_delivery_mutation.sql",
+    "functions/prevent_app_created_by_update.sql",
+    "functions/prevent_workflow_run_admission_identity_update.sql",
+    "tables/public/app_callback_deliveries.sql",
+    "tables/public/apps.sql",
+    "triggers/app_callback_deliveries.sql",
+    "triggers/apps.sql",
+    "triggers/workflow_runs.sql",
+];
+
 /// Where `file`, a path under `schema/`, breaks docs/database.md Rules 1,
 /// 2 and 4: only `tables/public/`, `types/`, `sequences/`, `partitions/`
 /// and `seeds/` hold schema files, and no file declares a trigger, function,
 /// procedure, rule or foreign key.
 pub(crate) fn desired_state_file_violations(file: &str, text: &str) -> Vec<String> {
+    if FORK_SCHEMA_FILES.contains(&file) {
+        return Vec::new();
+    }
     let allowed = [
         "tables/public/",
         "types/",
