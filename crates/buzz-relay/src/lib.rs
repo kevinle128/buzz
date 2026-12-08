@@ -2,10 +2,15 @@
 #![warn(missing_docs)]
 //! NIP-01 WebSocket relay for Buzz private team communication.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 /// Stdout access log: reads, auth attempts, and connection lifecycle.
 pub(crate) mod access;
 mod admission;
 mod build_info;
+#[cfg(test)]
+mod clippy_ban_witness;
 mod community_active;
 mod fenced_cache;
 mod host_cache;
@@ -53,6 +58,9 @@ pub mod invite_preview;
 pub mod invite_token;
 /// Fixed-schema evidence for the relay's earliest startup steps.
 pub mod lifecycle;
+/// Fences cache refills against invalidation.
+mod load_fence;
+mod members_only;
 mod membership_cache;
 /// Inter-relay mesh startup wiring (`BUZZ_MESH` seam).
 pub mod mesh_boot;
@@ -70,6 +78,8 @@ pub mod nip_fi_config;
 pub(crate) mod nip_fi_http;
 pub(crate) mod nip_fi_policy;
 pub mod nip_fi_resolver;
+/// PostgreSQL-backed NIP-FI command replay guard, disconnect store, and pruner.
+pub mod nip_fi_store;
 /// Deployment-global operator-listener mention delivery worker.
 pub mod operator_listener;
 /// Repository identity resolution and project claim authorization.
@@ -82,6 +92,8 @@ pub mod push_runtime;
 pub mod readiness;
 /// Axum router construction.
 pub mod router;
+/// Lets concurrent identical author lookups on `/query` share one read.
+mod shared_lookups;
 /// Per-key gates that let concurrent cache misses share one database read.
 mod shared_reads;
 /// Timing for startup work between metrics bind and serving.

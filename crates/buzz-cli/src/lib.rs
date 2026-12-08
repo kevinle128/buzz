@@ -1,3 +1,6 @@
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 pub mod agent_management;
 mod cached_assertion;
 mod client;
@@ -366,6 +369,52 @@ enum Cmd {
     /// Community moderation — reports queue, bans, timeouts, audit trail
     #[command(subcommand)]
     Moderation(ModerationCmd),
+    /// Escape hatch: run any Nostr filter or publish any event with the CLI's own credentials
+    #[command(subcommand)]
+    Raw(RawCmd),
+}
+
+/// `buzz raw` subcommands: query or publish any Nostr event with the CLI's
+/// own credentials, for reads and writes no purpose-built command covers.
+#[derive(Subcommand)]
+pub enum RawCmd {
+    /// Query events with one Nostr filter or an array of filters (POST /query).
+    ///
+    /// Prints the relay's JSON response as-is: usually an array of events,
+    /// signatures included, but some filters return an object. The relay
+    /// bounds each response, so pass your own `limit`.
+    #[command(
+        after_help = "Examples:\n  buzz raw query '{\"kinds\":[39002],\"#p\":[\"<hex pubkey>\"]}'\n  buzz raw query '[{\"kinds\":[0],\"authors\":[\"<hex>\"]},{\"kinds\":[3],\"limit\":1}]'\n  echo '{\"ids\":[\"<hex>\"]}' | buzz raw query -"
+    )]
+    Query {
+        /// Filter JSON: one object or an array of objects. Use `-` to read it from stdin.
+        filter: String,
+    },
+    /// Build, sign, and publish any event.
+    ///
+    /// Give `--kind` with optional `--tag` and `--content`, or a full unsigned
+    /// template with `--event-json` (fields: kind, content, tags, created_at).
+    /// The CLI signs with its own identity and attaches its NIP-OA auth tag;
+    /// an `auth` tag in the input is rejected, and so are gift wraps (kind 1059).
+    /// Replaceable and addressable kinds replace the whole stored event; use the
+    /// dedicated commands to change part of a profile or list.
+    #[command(
+        after_help = "Examples:\n  buzz raw publish --kind 1 --content 'hello'\n  buzz raw publish --kind 9 --tag '[\"h\",\"<channel uuid>\"]' --content 'hi'\n  buzz raw publish --event-json '{\"kind\":1,\"content\":\"hi\",\"tags\":[]}'"
+    )]
+    Publish {
+        /// Event kind.
+        #[arg(long, conflicts_with = "event_json")]
+        kind: Option<u16>,
+        /// Tag as a JSON array of strings, e.g. '["p","<hex>"]'. May be repeated.
+        #[arg(long = "tag", conflicts_with = "event_json")]
+        tag: Vec<String>,
+        /// Event content. Use `-` to read it from stdin.
+        #[arg(long, conflicts_with = "event_json")]
+        content: Option<String>,
+        /// Unsigned event template as JSON. Use `-` to read it from stdin.
+        #[arg(long)]
+        event_json: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -906,7 +955,7 @@ pub enum MessagesCmd {
 pub enum ChannelsCmd {
     /// List channels visible to the current identity
     #[command(
-        after_help = "Examples:\n  buzz channels list\n  buzz channels list --visibility open"
+        after_help = "Examples:\n  buzz channels list\n  buzz channels list --visibility open\n  buzz channels list --member --include-archived"
     )]
     List {
         /// Filter by visibility
@@ -915,6 +964,9 @@ pub enum ChannelsCmd {
         /// Only show channels where the current identity is a member
         #[arg(long, default_value_t = false)]
         member: bool,
+        /// Include archived channels in results
+        #[arg(long, default_value_t = false)]
+        include_archived: bool,
         /// Maximum number of channels to return [default: 500]
         #[arg(long)]
         limit: Option<u32>,
@@ -958,7 +1010,7 @@ pub enum ChannelsCmd {
     },
     /// Create a new channel
     #[command(
-        after_help = "Examples:\n  buzz channels create --name general --type stream --visibility open\n  buzz channels create --name design --type forum --visibility open --description \"Design discussions\"\n  buzz channels create --name standup --type stream --visibility open --ttl 3600  # ephemeral, archived after 1h idle\n  buzz channels create --name project-x --template \"Buzz Team\"  # type/visibility/canvas/roster from the template; explicit flags override\n  buzz channels create --name notes --type stream --visibility private --unlisted  # never listed, even after it is made open"
+        after_help = "Examples:\n  buzz channels create --name general --type stream --visibility open\n  buzz channels create --name design --type forum --visibility open --description \"Design discussions\"\n  buzz channels create --name standup --type stream --visibility open --ttl 3600  # ephemeral, archived after 1h idle\n  buzz channels create --name project-x --template \"Buzz Team\"  # type/visibility/canvas/roster from the template; explicit flags override\n  buzz channels create --name notes --type stream --visibility private --unlisted  # never listed, even after it is made open\n  buzz channels create --name leads --type stream --visibility open --admin-adds  # only owners and admins add people"
     )]
     Create {
         /// Channel name
@@ -985,6 +1037,12 @@ pub enum ChannelsCmd {
         /// `buzz-unlisted-channels`.
         #[arg(long)]
         unlisted: bool,
+        /// Let only owners and admins add people: nobody else can add
+        /// anyone, and nobody can join on their own. Change it later with
+        /// `channels update --admin-adds`. Refused if the relay does not
+        /// advertise `buzz-admin-adds`.
+        #[arg(long)]
+        admin_adds: bool,
         /// Apply a desktop-local channel template by name (case-insensitive):
         /// supplies default type/visibility/description/canvas, and resolves
         /// its agent roster against the relay to add as members.
@@ -995,9 +1053,9 @@ pub enum ChannelsCmd {
         #[arg(long, value_name = "PATH")]
         templates_file: Option<String>,
     },
-    /// Update channel name, description, visibility, join role, unlisted, auto-join, or ephemeral TTL
+    /// Update channel name, description, visibility, join role, unlisted, admin-only adds, auto-join, or ephemeral TTL
     #[command(
-        after_help = "Examples:\n  buzz channels update --channel <uuid> --name general\n  buzz channels update --channel <uuid> --visibility open\n  buzz channels update --channel <uuid> --visibility private\n  buzz channels update --channel <uuid> --join-role guest\n  buzz channels update --channel <uuid> --visibility open --unlisted true\n  buzz channels update --channel <uuid> --auto-join true"
+        after_help = "Examples:\n  buzz channels update --channel <uuid> --name general\n  buzz channels update --channel <uuid> --visibility open\n  buzz channels update --channel <uuid> --visibility private\n  buzz channels update --channel <uuid> --join-role guest\n  buzz channels update --channel <uuid> --visibility open --unlisted true\n  buzz channels update --channel <uuid> --admin-adds true\n  buzz channels update --channel <uuid> --auto-join true"
     )]
     Update {
         /// Channel UUID
@@ -1031,6 +1089,12 @@ pub enum ChannelsCmd {
         /// does not advertise `buzz-unlisted-channels`.
         #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
         unlisted: Option<bool>,
+        /// Let only owners and admins add people (`true`): nobody else can
+        /// add anyone or change a role, and nobody can join on their own.
+        /// `false` restores the usual rules. Owner/admin only. `true` is
+        /// refused if the relay does not advertise `buzz-admin-adds`.
+        #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+        admin_adds: Option<bool>,
         /// Whether the relay joins every new community member into this
         /// channel (a default channel). Relay owner/admin only; accepted only
         /// on an open, unarchived stream channel.
@@ -1091,16 +1155,26 @@ pub enum ChannelsCmd {
         #[arg(long)]
         channel: String,
     },
-    /// Add a member to a channel
+    /// Add members to a channel
+    ///
+    /// People are sent in events of up to 100 each, in order. People who are
+    /// already members are not skipped: `--role` also changes their role.
+    /// Unless exactly one `--pubkey` is given, it prints a report; `unknown`
+    /// lists people whose outcome is uncertain (no per-person result, or a
+    /// lost receipt), so check them before retrying.
     #[command(name = "add-member")]
     AddMember {
         /// Channel UUID
         #[arg(long)]
         channel: String,
-        /// Member pubkey (64-char hex)
+        /// Member pubkey (64-char hex); repeat to add several people
+        #[arg(long, required_unless_present = "pubkeys_file")]
+        pubkey: Vec<String>,
+        /// File with one member pubkey per line (`-` reads stdin)
         #[arg(long)]
-        pubkey: String,
-        /// Member role (owner, admin, member, guest, bot)
+        pubkeys_file: Option<String>,
+        /// Role for everyone added (owner, admin, member, guest, bot); also
+        /// changes the role of people who are already members
         #[arg(long)]
         role: Option<String>,
     },
@@ -1143,6 +1217,13 @@ pub enum CanvasCmd {
         /// Canvas content (markdown; use '-' to read from stdin)
         #[arg(long)]
         content: String,
+        /// Replace only if this revision (64-char hex event ID) is still the
+        /// head, or `none` to create only when no canvas exists. Take it from
+        /// `canvas history --limit 1` and read that revision with
+        /// `canvas get --revision`. A moved head exits 5 (conflict). Without
+        /// it, set replaces whatever is current.
+        #[arg(long)]
+        expected: Option<String>,
     },
     /// List canvas revision history for a channel, newest first
     History {
@@ -1422,7 +1503,8 @@ pub enum DmsCmd {
     },
     /// Open a new direct message with one or more users
     Open {
-        /// User pubkey(s) to DM (64-char hex, 1-8)
+        /// User pubkey(s) to DM (64-char hex). A DM holds at most 9 people,
+        /// you included; agents do not count.
         #[arg(long = "pubkey")]
         pubkeys: Vec<String>,
     },
@@ -1434,6 +1516,11 @@ pub enum DmsCmd {
         /// User pubkey to add (64-char hex)
         #[arg(long)]
         pubkey: String,
+        /// Add them to this DM with its history, instead of starting a new DM
+        /// of its people and them (agents stay behind). A person added to a DM of one person and their agents
+        /// always starts a new DM. Agents cannot use this.
+        #[arg(long)]
+        include_history: bool,
     },
     /// Hide a DM conversation from your DM list
     Hide {
@@ -1445,17 +1532,24 @@ pub enum DmsCmd {
 
 #[derive(Subcommand)]
 pub enum UsersCmd {
-    /// Look up user profiles by pubkey or name
+    /// Look up user profiles by pubkey or name. Where the community
+    /// advertises verified profiles, a person's relay-verified username, full
+    /// name and issuer appear in a `verified` object
     Get {
         /// User pubkey(s) to look up (64-char hex). Omit for your own profile
         #[arg(long = "pubkey")]
         pubkeys: Vec<String>,
-        /// Search by display name (case-insensitive substring match)
+        /// Search by display name (case-insensitive substring match). Where
+        /// verified profiles are advertised: profile or verified name, by word prefix
         #[arg(long = "name")]
         name: Option<String>,
         /// Scope an exact-name agent lookup to its owner (`me`, hex, or npub)
         #[arg(long = "owner", requires = "name")]
         owner: Option<String>,
+        /// Keep archived identities in `--name` results (marked `"archived": true`).
+        /// `--pubkey` lookups always return and mark them
+        #[arg(long = "include-archived", requires = "name")]
+        include_archived: bool,
     },
     /// Update the current identity's profile
     #[command(name = "set-profile")]
@@ -2796,6 +2890,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Upload(sub) => commands::upload::dispatch(sub, &client).await,
         Cmd::Mem(sub) => commands::mem::dispatch(sub, &client).await,
         Cmd::Moderation(sub) => commands::moderation::dispatch(sub, &client, &cli.format).await,
+        Cmd::Raw(sub) => commands::raw::dispatch(sub, &client).await,
         Cmd::Pack(_) | Cmd::Guide { .. } | Cmd::Auth(_) => unreachable!("handled above"),
     }
 }
@@ -3085,6 +3180,7 @@ mod tests {
             "patches",
             "pr",
             "projects",
+            "raw",
             "reactions",
             "repos",
             "sidebar",
@@ -3279,6 +3375,7 @@ mod tests {
         assert_eq!(names(&cmd, "media"), vec!["get", "publish", "unpublish"]);
         assert_eq!(names(&cmd, "upload"), vec!["file"]);
         assert_eq!(names(&cmd, "pack"), vec!["inspect", "validate"]);
+        assert_eq!(names(&cmd, "raw"), vec!["publish", "query"]);
         assert_eq!(
             names(&cmd, "moderation"),
             vec![
@@ -3312,6 +3409,7 @@ mod tests {
             ("patches", 4),
             ("pr", 5),
             ("projects", 8),
+            ("raw", 2),
             ("reactions", 3),
             ("repos", 6),
             ("social", 7),

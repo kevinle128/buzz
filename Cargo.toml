@@ -5,7 +5,9 @@ members = [
     "crates/ifc-core",
     "crates/buzz-conformance",
     "crates/buzz-push-gateway",
+    "crates/buzz-webhook-gateway",
     "crates/buzz-db",
+    "crates/buzz-migration-lint",
     "crates/buzz-pubsub",
     "crates/buzz-auth",
     "crates/buzz-search",
@@ -34,6 +36,7 @@ members = [
     "crates/buzz-audio-client",
     "crates/buzz-backend-kubernetes",
     "crates/buzz-datastore-tracing",
+    "crates/buzz-scope-lint",
     "examples/countdown-bot",
 ]
 exclude = ["desktop/src-tauri"]
@@ -109,6 +112,10 @@ jsonwebtoken = { version = "10.4.0", default-features = false, features = ["aws_
 
 # HTTP client (webhook delivery)
 reqwest = { version = "0.13", features = ["json", "rustls", "stream"], default-features = false }
+opensearch = { version = "2.4", default-features = false, features = ["rustls-tls", "aws-auth"] }
+# AWS credential chain, for SigV4-signed OpenSearch requests
+aws-config = "1"
+aws-credential-types = "1"
 
 # Cryptography
 sha2      = "0.11"
@@ -145,6 +152,7 @@ schemars = { version = "1", default-features = false }
 buzz-core = { path = "crates/buzz-core" }
 buzz-conformance = { path = "crates/buzz-conformance" }
 buzz-db = { path = "crates/buzz-db" }
+buzz-migration-lint = { path = "crates/buzz-migration-lint" }
 buzz-deletion = { path = "crates/buzz-deletion" }
 buzz-feature-flags = { path = "crates/buzz-feature-flags" }
 buzz-auth = { path = "crates/buzz-auth" }

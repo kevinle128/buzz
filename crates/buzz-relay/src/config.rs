@@ -161,6 +161,19 @@ pub struct Config {
     /// independently so reader capacity can be tuned against the replica's
     /// headroom without touching the writer pool.
     pub db_read_pool_size: Option<u32>,
+    /// Warm floor of the read-replica pool (`BUZZ_DB_READ_POOL_MIN`). `None`
+    /// keeps one fifth of the reader ceiling. See
+    /// [`buzz_db::DbConfig::read_min_connections`].
+    pub db_read_pool_min: Option<u32>,
+    /// Connection lifetime ceiling for the writer and reader pools
+    /// (`BUZZ_DB_MAX_LIFETIME_SECS`). `None` keeps the `buzz-db` default.
+    /// See [`buzz_db::DbConfig::max_lifetime_secs`].
+    pub db_max_lifetime_secs: Option<u64>,
+    /// Retirement window before that ceiling
+    /// (`BUZZ_DB_MAX_LIFETIME_JITTER_SECS`; `0` disables). `None` keeps the
+    /// `buzz-db` default. See
+    /// [`buzz_db::DbConfig::max_lifetime_jitter_secs`].
+    pub db_max_lifetime_jitter_secs: Option<u64>,
     /// Public WebSocket URL of this relay, advertised in NIP-11.
     pub relay_url: String,
     /// Public WebSocket URL of the dedicated device-pairing relay, when configured.
@@ -284,7 +297,7 @@ pub struct Config {
     /// Unlike `relay_owner_pubkey` (a role *within* the deployment community),
     /// operators span tenants: they may create new communities and bootstrap
     /// initial owners, but hold no implicit tenant membership row.
-    /// Empty (the default) disables community provisioning entirely — fail closed.
+    /// When empty, only explicit Staff operators can use the management endpoints.
     ///
     /// Set via `RELAY_OPERATOR_PUBKEYS` as a comma-separated list of 64-char
     /// hex pubkeys. Invalid entries are rejected at startup (config error), not
@@ -304,6 +317,19 @@ pub struct Config {
     /// Endpoint receiving each new per-community storage snapshot
     /// (`BUZZ_STORAGE_USAGE_URL`). Unset disables storage-usage delivery.
     pub storage_usage_delivery_url: Option<url::Url>,
+
+    /// OpenSearch cluster for message search (`BUZZ_OPENSEARCH_URL`, with
+    /// optional `BUZZ_OPENSEARCH_USERNAME` and `BUZZ_OPENSEARCH_PASSWORD`, or
+    /// `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` and `BUZZ_OPENSEARCH_AWS_REGION`).
+    /// When set, admitted messages are queued in the search outbox and the
+    /// indexer keeps the index up to date; searches still use Postgres.
+    pub opensearch: Option<buzz_search::opensearch::OpenSearchConfig>,
+
+    /// Search indexer workers on the lease-holding instance
+    /// (`BUZZ_SEARCH_INDEXER_WORKERS`, default 1): how many bulk requests,
+    /// each holding a database connection, it keeps in flight. Workers can
+    /// share one community's queue.
+    pub search_indexer_workers: usize,
 
     /// Allow NIP-OA owner attestation for relay membership.
     ///
@@ -347,6 +373,8 @@ pub struct Config {
     ///
     /// Default: `any`. Set via `BUZZ_WORKFLOW_AGENT_MENTIONS=any|owner`.
     pub workflow_agent_mentions: buzz_workflow::AgentMentions,
+    /// Permit plain HTTP for outbound workflow webhooks. Defaults to false.
+    pub workflow_allow_http_webhooks: bool,
 
     /// Optional override for ephemeral channel TTL (in seconds).
     /// When set, any channel created with a TTL tag will use this value instead
@@ -410,11 +438,12 @@ pub struct Config {
     pub admin: Option<AdminConfig>,
 
     /// Optional path to the web UI `dist/` directory.
-    /// When set, the relay serves the invite landing page and its static assets.
+    /// When set, the relay serves the invite landing page, the `/open/` link
+    /// page and their static assets.
     /// When unset, no static file serving happens (relay behaves as before).
     pub web_dir: Option<std::path::PathBuf>,
     /// Whether the configured web bundle serves Git browser routes in addition
-    /// to the public invite landing page. Defaults to false.
+    /// to the public invite and `/open/` link pages. Defaults to false.
     pub serve_git_web_gui: bool,
 
     /// NIP-FI federated-identity enforcement configuration.
@@ -495,6 +524,38 @@ fn positive_u64_from_env(name: &str, default: u64) -> Result<u64, ConfigError> {
     }
 }
 
+const MAX_VIDEO_DURATION_SECS_VAR: &str = "BUZZ_MAX_VIDEO_DURATION_SECS";
+
+/// Reads `BUZZ_MAX_VIDEO_DURATION_SECS`. A malformed, zero, or out-of-range
+/// value fails startup instead of silently keeping the default limit.
+fn max_video_duration_secs_from_env() -> Result<u32, ConfigError> {
+    parse_max_video_duration_secs(std::env::var(MAX_VIDEO_DURATION_SECS_VAR))
+}
+
+fn parse_max_video_duration_secs(
+    raw: Result<String, std::env::VarError>,
+) -> Result<u32, ConfigError> {
+    const NAME: &str = MAX_VIDEO_DURATION_SECS_VAR;
+    match raw {
+        Ok(raw) => raw
+            .parse::<u32>()
+            .ok()
+            .filter(|secs| *secs > 0)
+            .ok_or_else(|| {
+                ConfigError::InvalidValue(format!(
+                    "{NAME} must be a positive integer no greater than {}",
+                    u32::MAX
+                ))
+            }),
+        Err(std::env::VarError::NotPresent) => {
+            Ok(buzz_media::config::DEFAULT_MAX_VIDEO_DURATION_SECS)
+        }
+        Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::InvalidValue(format!(
+            "{NAME} must be valid Unicode"
+        ))),
+    }
+}
+
 fn rate_limit_config_from_env() -> Result<buzz_auth::RateLimitConfig, ConfigError> {
     let defaults = buzz_auth::RateLimitConfig::default();
     Ok(buzz_auth::RateLimitConfig {
@@ -554,6 +615,10 @@ fn parse_operator_api_origin(raw: &str) -> Result<String, ConfigError> {
     Ok(raw.trim_end_matches('/').to_string())
 }
 
+/// The gateway's platform-neutral delivery route, and its APNs-named alias,
+/// which gateways keep serving until relays have moved to the neutral route.
+const PUSH_GATEWAY_DELIVERY_PATHS: [&str; 2] = ["/v1/deliveries", "/v1/deliveries/apns"];
+
 fn parse_push_gateway_delivery_url(raw: &str) -> Result<url::Url, ConfigError> {
     let url = url::Url::parse(raw.trim()).map_err(|e| {
         ConfigError::InvalidValue(format!(
@@ -565,12 +630,12 @@ fn parse_push_gateway_delivery_url(raw: &str) -> Result<url::Url, ConfigError> {
         || (url.scheme() == "https" && url.port().is_some())
         || !url.username().is_empty()
         || url.password().is_some()
-        || url.path() != "/v1/deliveries/apns"
+        || !PUSH_GATEWAY_DELIVERY_PATHS.contains(&url.path())
         || url.query().is_some()
         || url.fragment().is_some()
     {
         return Err(ConfigError::InvalidValue(
-            "BUZZ_PUSH_GATEWAY_DELIVERY_URL must be an exact HTTP(S) /v1/deliveries/apns URL without credentials, query, or fragment; explicit ports are supported only for HTTP"
+            "BUZZ_PUSH_GATEWAY_DELIVERY_URL must be an exact HTTP(S) /v1/deliveries (or the older /v1/deliveries/apns) URL without credentials, query, or fragment; explicit ports are supported only for HTTP"
                 .to_string(),
         ));
     }
@@ -629,7 +694,7 @@ fn parse_operator_listener_delivery_urls(
     Ok(endpoints)
 }
 
-fn parse_bool(name: &str, default: bool) -> Result<bool, ConfigError> {
+pub(crate) fn parse_bool(name: &str, default: bool) -> Result<bool, ConfigError> {
     match std::env::var(name) {
         Err(std::env::VarError::NotPresent) => Ok(default),
         Err(error) => Err(ConfigError::InvalidValue(format!(
@@ -797,6 +862,20 @@ impl Config {
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|&v| v > 0);
+
+        let db_read_pool_min = std::env::var("BUZZ_DB_READ_POOL_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0);
+
+        let db_max_lifetime_secs = std::env::var("BUZZ_DB_MAX_LIFETIME_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0);
+
+        let db_max_lifetime_jitter_secs = std::env::var("BUZZ_DB_MAX_LIFETIME_JITTER_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
 
         let relay_url =
             std::env::var("RELAY_URL").unwrap_or_else(|_| "ws://localhost:3000".to_string());
@@ -1019,6 +1098,31 @@ impl Config {
                 )));
             }
         };
+        let opensearch = parse_opensearch_config(
+            optional_utf8_env("BUZZ_OPENSEARCH_URL")?,
+            optional_utf8_env("BUZZ_OPENSEARCH_USERNAME")?,
+            optional_utf8_env("BUZZ_OPENSEARCH_PASSWORD")?,
+            parse_bool("BUZZ_OPENSEARCH_PREVIEW", false)?,
+        )
+        .map_err(ConfigError::InvalidValue)?;
+        let aws_region = match optional_utf8_env("AWS_REGION")? {
+            Some(region) if !region.trim().is_empty() => Some(region),
+            _ => optional_utf8_env("AWS_DEFAULT_REGION")?,
+        };
+        let opensearch = buzz_search::opensearch::OpenSearchConfig::with_aws_sigv4(
+            opensearch,
+            optional_utf8_env("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE")?,
+            optional_utf8_env("BUZZ_OPENSEARCH_AWS_REGION")?,
+            aws_region,
+        )
+        .map_err(ConfigError::InvalidValue)?;
+        let search_indexer_workers =
+            parse_search_indexer_workers(optional_utf8_env("BUZZ_SEARCH_INDEXER_WORKERS")?)
+                .map_err(ConfigError::InvalidValue)?;
+        if opensearch.is_some() {
+            check_indexer_workers_fit_pool(search_indexer_workers, db_pool_size)
+                .map_err(ConfigError::InvalidValue)?;
+        }
         if !operator_listener_delivery_urls.is_empty() && relay_operator_api_origin.is_none() {
             error!(
                 "BUZZ_OPERATOR_LISTENERS is set but RELAY_OPERATOR_API_ORIGIN is not — operator-listener registration requests will reject every request until RELAY_OPERATOR_API_ORIGIN is set"
@@ -1120,6 +1224,7 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(500 * 1024 * 1024),
+            max_video_duration_secs: max_video_duration_secs_from_env()?,
             max_file_bytes: std::env::var("BUZZ_MAX_FILE_BYTES")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1534,6 +1639,9 @@ impl Config {
             redis_url,
             db_pool_size,
             db_read_pool_size,
+            db_read_pool_min,
+            db_max_lifetime_secs,
+            db_max_lifetime_jitter_secs,
             relay_url,
             pairing_relay_url,
             max_connections,
@@ -1569,6 +1677,8 @@ impl Config {
             multi_community_relay,
             operator_listener_delivery_urls,
             storage_usage_delivery_url,
+            opensearch,
+            search_indexer_workers,
             allow_nip_oa_auth,
             klipy,
             media,
@@ -1578,6 +1688,7 @@ impl Config {
             media_uploads_per_minute,
             audit_enabled,
             workflow_agent_mentions,
+            workflow_allow_http_webhooks: parse_optional_bool("BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS")?,
             ephemeral_ttl_override,
             git_repo_path,
             git_pack_cache_path,
@@ -1633,9 +1744,211 @@ impl Config {
     }
 }
 
+/// An environment variable that must be UTF-8 if set.
+fn optional_utf8_env(name: &str) -> Result<Option<String>, ConfigError> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(ConfigError::InvalidValue(format!(
+            "{name} must be valid UTF-8: {error}"
+        ))),
+    }
+}
+
+/// Parse the search indexer worker count: a whole number from 1 to 32,
+/// default 1.
+fn parse_search_indexer_workers(value: Option<String>) -> Result<usize, String> {
+    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+        return Ok(1);
+    };
+    value
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|workers| (1..=32).contains(workers))
+        .ok_or_else(|| "BUZZ_SEARCH_INDEXER_WORKERS must be a whole number from 1 to 32".into())
+}
+
+/// Each indexer worker holds a database connection for the length of a bulk
+/// request, so more workers than half the pool can leave the relay's own
+/// requests waiting for a connection whenever the cluster is slow.
+fn check_indexer_workers_fit_pool(workers: usize, pool_size: u32) -> Result<(), String> {
+    if workers.saturating_mul(2) <= pool_size as usize {
+        return Ok(());
+    }
+    Err(format!(
+        "BUZZ_SEARCH_INDEXER_WORKERS ({workers}) must be at most half of BUZZ_DB_POOL_SIZE \
+         ({pool_size}): each worker holds a database connection while it writes to OpenSearch"
+    ))
+}
+
+/// Parse the OpenSearch settings via `buzz_search`, adding the relay's
+/// `BUZZ_OPENSEARCH_PREVIEW` opt-in gate.
+fn parse_opensearch_config(
+    url: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+    preview: bool,
+) -> Result<Option<buzz_search::opensearch::OpenSearchConfig>, String> {
+    let config = buzz_search::opensearch::OpenSearchConfig::parse_parts(url, username, password)?;
+    if config.is_some() && !preview {
+        return Err("BUZZ_OPENSEARCH_URL needs BUZZ_OPENSEARCH_PREVIEW=true: OpenSearch indexing is still in preview (see known gaps for late writes and Postgres failover)".into());
+    }
+    Ok(config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_indexer_workers_default_to_one_and_are_bounded() {
+        let some = |value: &str| Some(value.to_string());
+        assert_eq!(parse_search_indexer_workers(None), Ok(1));
+        assert_eq!(parse_search_indexer_workers(some(" ")), Ok(1));
+        assert_eq!(parse_search_indexer_workers(some("4")), Ok(4));
+        for invalid in ["0", "33", "-1", "two"] {
+            assert!(
+                parse_search_indexer_workers(some(invalid)).is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(check_indexer_workers_fit_pool(8, 16).is_ok());
+        assert!(check_indexer_workers_fit_pool(8, 15).is_err());
+    }
+
+    #[test]
+    fn opensearch_config_is_optional_and_validated() {
+        let some = |value: &str| Some(value.to_string());
+        assert!(parse_opensearch_config(None, None, None, false)
+            .unwrap()
+            .is_none());
+        assert!(parse_opensearch_config(some(" "), None, None, false)
+            .unwrap()
+            .is_none());
+        assert!(parse_opensearch_config(None, some(""), some(""), false)
+            .unwrap()
+            .is_none());
+        let config =
+            parse_opensearch_config(some("http://localhost:9200"), some(""), some(" "), true)
+                .unwrap()
+                .unwrap();
+        assert!(config.basic_auth.is_none());
+
+        assert!(
+            parse_opensearch_config(some("http://localhost:9200"), None, None, false).is_err(),
+            "a URL without the preview opt-in"
+        );
+        let config = parse_opensearch_config(some("http://localhost:9200"), None, None, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.url, "http://localhost:9200/");
+        assert!(config.basic_auth.is_none());
+        assert_eq!(config.index_prefix, "buzz-");
+
+        let config = parse_opensearch_config(
+            some("https://search.example.org"),
+            some("relay"),
+            some("secret"),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.basic_auth, Some(("relay".into(), "secret".into())));
+        assert!(!format!("{config:?}").contains("secret"));
+
+        for (url, username, password) in [
+            (some("ftp://search.example.org"), None, None),
+            (some("https://user:pw@search.example.org"), None, None),
+            (some("https://search.example.org?x=1"), None, None),
+            (some("not a url"), None, None),
+            (some("https://search.example.org"), some("relay"), None),
+            (None, some("relay"), some("secret")),
+        ] {
+            assert!(
+                parse_opensearch_config(url.clone(), username, password, true).is_err(),
+                "{url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opensearch_aws_sigv4_is_off_by_default_and_validated() {
+        let some = |value: &str| Some(value.to_string());
+        let cluster = |username: Option<String>, password: Option<String>| {
+            parse_opensearch_config(some("https://search.example.org"), username, password, true)
+                .unwrap()
+        };
+        let signing = |config: Option<buzz_search::opensearch::OpenSearchConfig>| {
+            config.and_then(|config| config.aws_sigv4)
+        };
+
+        let unsigned = buzz_search::opensearch::OpenSearchConfig::with_aws_sigv4(
+            cluster(None, None),
+            None,
+            some(" "),
+            some("us-east-1"),
+        );
+        assert_eq!(signing(unsigned.unwrap()), None);
+        let basic = buzz_search::opensearch::OpenSearchConfig::with_aws_sigv4(
+            cluster(some("relay"), some("secret")),
+            None,
+            None,
+            some("us-east-1"),
+        );
+        assert!(basic.unwrap().unwrap().basic_auth.is_some());
+
+        for (service, region, aws_region, expected) in [
+            ("aoss", some("eu-west-1"), some("us-east-1"), "eu-west-1"),
+            ("es", None, some("us-east-1"), "us-east-1"),
+        ] {
+            let signed = buzz_search::opensearch::OpenSearchConfig::with_aws_sigv4(
+                cluster(None, None),
+                some(service),
+                region,
+                aws_region,
+            );
+            let signed = signing(signed.unwrap()).unwrap();
+            assert_eq!(
+                (signed.service.as_str(), signed.region.as_str()),
+                (service, expected)
+            );
+        }
+
+        for (opensearch, service, region, aws_region, why) in [
+            (cluster(None, None), some("aoss"), None, None, "no region"),
+            (
+                cluster(None, None),
+                some("s3"),
+                some("us-east-1"),
+                None,
+                "unknown service",
+            ),
+            (
+                cluster(some("relay"), some("secret")),
+                some("aoss"),
+                some("us-east-1"),
+                None,
+                "with basic auth",
+            ),
+            (None, some("aoss"), some("us-east-1"), None, "no URL"),
+            (
+                cluster(None, None),
+                None,
+                some("us-east-1"),
+                None,
+                "region without service",
+            ),
+        ] {
+            assert!(
+                buzz_search::opensearch::OpenSearchConfig::with_aws_sigv4(
+                    opensearch, service, region, aws_region
+                )
+                .is_err(),
+                "{why}"
+            );
+        }
+    }
 
     #[test]
     fn klipy_config_debug_redacts_the_api_key() {
@@ -1695,6 +2008,67 @@ mod tests {
             Some(value) => std::env::set_var("BUZZ_NIP_FI_CHANGES", value),
             None => std::env::remove_var("BUZZ_NIP_FI_CHANGES"),
         }
+    }
+
+    #[test]
+    fn max_video_duration_parse_defaults_and_rejects_bad_values() {
+        use std::env::VarError;
+        assert_eq!(
+            parse_max_video_duration_secs(Err(VarError::NotPresent)).unwrap(),
+            1800
+        );
+        assert_eq!(
+            parse_max_video_duration_secs(Ok("3600".into())).unwrap(),
+            3600
+        );
+        assert_eq!(
+            parse_max_video_duration_secs(Ok("4294967295".into())).unwrap(),
+            u32::MAX
+        );
+        // Invalid values are checked through the pure parser so no test ever
+        // puts an invalid value into the shared process environment.
+        for invalid in ["0", "-1", "30m", "", " 60", "4294967296"] {
+            assert!(
+                matches!(
+                    parse_max_video_duration_secs(Ok(invalid.into())),
+                    Err(ConfigError::InvalidValue(message))
+                    if message.contains(MAX_VIDEO_DURATION_SECS_VAR)
+                ),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    /// Restores one environment variable on drop, including after a failed
+    /// assertion.
+    struct RestoreEnv {
+        name: &'static str,
+        before: Option<String>,
+    }
+
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.before.take() {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    #[test]
+    fn config_from_env_reads_max_video_duration() {
+        let (_fi, _cfg) = env_guards();
+        let _restore = RestoreEnv {
+            name: MAX_VIDEO_DURATION_SECS_VAR,
+            before: std::env::var(MAX_VIDEO_DURATION_SECS_VAR).ok(),
+        };
+        // Only valid values go into the environment: other tests may call
+        // `Config::from_env()` without these locks.
+        std::env::set_var(MAX_VIDEO_DURATION_SECS_VAR, "3600");
+        assert_eq!(
+            Config::from_env().unwrap().media.max_video_duration_secs,
+            3600
+        );
     }
 
     // The three `source=database` startup guards. Mutation: dropping any one
@@ -1879,7 +2253,7 @@ mod tests {
         );
         assert!(
             config.relay_operator_pubkeys.is_empty(),
-            "relay_operator_pubkeys should default empty (provisioning disabled)"
+            "relay_operator_pubkeys should default empty"
         );
         assert!(
             !config.allow_nip_oa_auth,
@@ -2508,6 +2882,56 @@ mod tests {
     }
 
     #[test]
+    fn db_pool_tuning_env_overrides_and_invalid_fallback() {
+        let _guards = env_guards();
+        let keys = [
+            "BUZZ_DB_READ_POOL_MIN",
+            "BUZZ_DB_MAX_LIFETIME_SECS",
+            "BUZZ_DB_MAX_LIFETIME_JITTER_SECS",
+        ];
+        let previous: Vec<_> = keys.iter().map(std::env::var_os).collect();
+        let read = |values: [Option<&str>; 3]| {
+            for (key, value) in keys.iter().zip(values) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+            let config = Config::from_env().expect("config");
+            (
+                config.db_read_pool_min,
+                config.db_max_lifetime_secs,
+                config.db_max_lifetime_jitter_secs,
+            )
+        };
+
+        let unset = read([None, None, None]);
+        let overridden = read([Some("30"), Some(" 600 "), Some("120")]);
+        let zero = read([Some("0"), Some("0"), Some("0")]);
+        let junk = read([Some("x"), Some("-5"), Some("soon")]);
+
+        for (key, value) in keys.iter().zip(previous) {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+
+        assert_eq!(
+            unset,
+            (None, None, None),
+            "unset keeps the buzz-db defaults"
+        );
+        assert_eq!(overridden, (Some(30), Some(600), Some(120)));
+        assert_eq!(
+            zero,
+            (None, None, Some(0)),
+            "zero floor and lifetime fall back; zero jitter disables it"
+        );
+        assert_eq!(junk, (None, None, None), "unparsable values fall back");
+    }
+
+    #[test]
     fn read_database_url_unset_or_blank_is_none() {
         let _guards = env_guards();
         let previous = std::env::var_os("READ_DATABASE_URL");
@@ -2691,6 +3115,27 @@ mod tests {
             std::env::set_var("BUZZ_AUDIT_ENABLED", value);
         } else {
             std::env::remove_var("BUZZ_AUDIT_ENABLED");
+        }
+    }
+
+    #[test]
+    fn workflow_http_webhooks_require_operator_opt_in() {
+        const NAME: &str = "BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS";
+        let _guards = env_guards();
+        let previous = std::env::var_os(NAME);
+        for (value, expected) in [(None, false), (Some("false"), false), (Some("true"), true)] {
+            match value {
+                Some(value) => std::env::set_var(NAME, value),
+                None => std::env::remove_var(NAME),
+            }
+            assert_eq!(
+                Config::from_env().unwrap().workflow_allow_http_webhooks,
+                expected
+            );
+        }
+        match previous {
+            Some(value) => std::env::set_var(NAME, value),
+            None => std::env::remove_var(NAME),
         }
     }
 
@@ -2887,7 +3332,7 @@ mod tests {
 
         std::env::set_var(
             "BUZZ_PUSH_GATEWAY_DELIVERY_URL",
-            "https://push.example/v1/deliveries/apns",
+            "https://push.example/v1/deliveries",
         );
         let config = Config::from_env().expect("enabled push config");
         assert!(config.push_enabled);
@@ -2896,7 +3341,7 @@ mod tests {
                 .push_gateway_delivery_url
                 .as_ref()
                 .map(url::Url::as_str),
-            Some("https://push.example/v1/deliveries/apns")
+            Some("https://push.example/v1/deliveries")
         );
 
         std::env::set_var("BUZZ_PUSH_GATEWAY_DELIVERY_URL", "");
@@ -2943,16 +3388,30 @@ mod tests {
 
     #[test]
     fn push_gateway_url_is_exact_and_fail_closed() {
-        assert!(parse_push_gateway_delivery_url("https://push.example/v1/deliveries/apns").is_ok());
-        let delivery_url = "http://push.example:8080/v1/deliveries/apns";
-        assert_eq!(
-            parse_push_gateway_delivery_url(delivery_url)
-                .unwrap()
-                .as_str(),
-            delivery_url
-        );
-        assert!(parse_push_gateway_delivery_url("http://push-gateway/v1/deliveries/apns").is_ok());
+        for delivery_url in [
+            "https://push.example/v1/deliveries",
+            "https://push.example/v1/deliveries/apns",
+            "http://push.example:8080/v1/deliveries",
+            "http://push.example:8080/v1/deliveries/apns",
+            "http://push-gateway/v1/deliveries",
+            "http://push-gateway/v1/deliveries/apns",
+        ] {
+            assert_eq!(
+                parse_push_gateway_delivery_url(delivery_url)
+                    .unwrap()
+                    .as_str(),
+                delivery_url
+            );
+        }
         for invalid in [
+            "http://push-gateway:8080/v1/deliveries?token=x",
+            "http://user@push-gateway:8080/v1/deliveries",
+            "http://push-gateway:8080/v1/deliveries#fragment",
+            "https://push.example:8443/v1/deliveries",
+            "https://push.example/v1/deliveries/",
+            "https://push.example/v1/deliveries?token=x",
+            "https://user@push.example/v1/deliveries",
+            "https://push.example/v1/deliveries/other",
             "ftp://push.example/v1/deliveries/apns",
             "http://push-gateway:8080/v1/deliveries/apns?token=x",
             "http://user@push-gateway:8080/v1/deliveries/apns",

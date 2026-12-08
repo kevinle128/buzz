@@ -115,13 +115,21 @@ below). It is omitted on all other frame kinds.
 
 ### Frame Kinds
 
-| `kind`             | Description                                                        |
-|--------------------|--------------------------------------------------------------------|
-| `acp_read`         | Inbound ACP protocol frame (model → harness)                       |
-| `acp_write`        | Outbound ACP protocol frame (harness → model)                      |
-| `turn_started`     | A new agent turn has begun                                         |
-| `session_resolved` | Session completed or terminated                                    |
-| `control_result`   | Acknowledgement telemetry emitted after processing a control frame |
+| `kind`             | Description                                              |
+|--------------------|----------------------------------------------------------|
+| `acp_read`         | Inbound ACP protocol frame (model → harness)             |
+| `acp_write`        | Outbound ACP protocol frame (harness → model)            |
+| `turn_started`     | A new agent turn has begun                               |
+| `session_resolved` | Session completed or terminated                          |
+| `control_result`   | The agent's answer to a control frame (see below)        |
+| `batch`            | Several frames of one channel, sent together (see below) |
+
+A `batch` frame's `payload` is `{ "events": [ ... ] }`, a list of complete
+`ObserverEvent` objects for the same channel, each with its own `seq`,
+`timestamp`, `kind` and `payload`. Its own metadata mirrors the last inner
+event. Clients MUST process each inner event as if it had arrived on its own,
+in list order. An agent MAY batch any frame kind, including `control_result`,
+so a client that ignores `batch` can miss the answer to a control frame.
 
 Permission `acp_read` frames (carrying `session/request_permission` calls) always
 include an `authorization` envelope. The corresponding `acp_write` (the harness
@@ -177,38 +185,175 @@ does not match any live pending entry.
 
 ### Control (`frame=control`)
 
-The `content` field decrypts to a JSON object with a required `type` field.
-Implementations MUST ignore events with unrecognized `type` values.
+The `content` field decrypts to a JSON object whose `type` names the command.
+The defined types are `cancel_turn`, `cancel_thread_turn`, `switch_model`,
+`publish_project_owner_announcements` and `permission_decision`. Implementations MUST ignore events with
+unrecognized `type` values, and SHOULD drop a frame whose required fields are
+missing or invalid without answering it.
+
+The agent answers a control frame with a telemetry frame of `kind`
+`control_result`. Its `payload` carries the command's `type`, a `status` and
+the frame's `requestId`, so the owner can match the answer to the command that
+caused it and ignore answers to earlier ones. A sender that gets no answer
+cannot tell a dropped frame from an offline or outdated agent, and SHOULD time
+out.
 
 #### `cancel_turn`
 
-Cancel the in-flight agent turn for the given channel.
+Stops the agent's running turn in a channel.
 
 ```json
 {
   "type":      "cancel_turn",
-  "channelId": "<channel_uuid>"
+  "channelId": "<channel_uuid>",
+  "requestId": "<opaque_id>"
 }
 ```
 
+| Field       | Required | Meaning                                  |
+|-------------|----------|------------------------------------------|
+| `channelId` | yes      | Channel the turn runs in.                |
+| `requestId` | no       | Opaque correlator, echoed in the result. |
+
+The target is the whole channel. An agent with more than one session in the
+channel MUST NOT pick one and answers `ambiguous_target`. An agent MUST ignore
+any other field, such as a `threadRootId`, and MUST NOT narrow the target from
+it; a sender that stops one thread uses `cancel_thread_turn`.
+
+The result is a `control_result` telemetry frame with `channelId` set:
+
+```json
+{ "type": "cancel_turn", "status": "sent", "requestId": "<opaque_id>" }
+```
+
+| `status`           | Meaning                                                          |
+|--------------------|------------------------------------------------------------------|
+| `sent`             | A running turn was signalled to stop. It may not have ended yet. |
+| `no_active_turn`   | No turn was running there, or it was already stopping.           |
+| `ambiguous_target` | The channel has more than one session.                           |
+
+`sent` is not proof that the turn ended. A sender that needs that SHOULD watch
+the turn's own telemetry, or other evidence of activity, end.
+
+#### `cancel_thread_turn`
+
+Stops the agent's running turn in one thread of a channel.
+
+```json
+{
+  "type":         "cancel_thread_turn",
+  "channelId":    "<channel_uuid>",
+  "threadRootId": "<event_id_hex>",
+  "requestId":    "<opaque_id>"
+}
+```
+
+| Field          | Required | Meaning                                                  |
+|----------------|----------|----------------------------------------------------------|
+| `channelId`    | yes      | Channel the turn runs in.                                |
+| `threadRootId` | yes      | Root event id (64 hex characters) of the thread to stop. |
+| `requestId`    | no       | Opaque correlator, echoed in the result.                 |
+
+The agent stops the turn of the session that serves that thread. An agent that
+keeps one session for the whole channel (or a DM) stops that session's turn,
+since every thread of the channel runs in it. An agent that keeps a session per
+thread MUST NOT stop a session that may serve another thread. A frame without a
+valid `threadRootId` is dropped unanswered.
+
+An agent that predates this type ignores it, as it does any unrecognized
+`type`, so a sender gets no answer rather than a stop of another thread's turn,
+and SHOULD time out.
+
+The result is a `control_result` telemetry frame with `channelId` set:
+
+```json
+{ "type": "cancel_thread_turn", "status": "sent", "requestId": "<opaque_id>" }
+```
+
+| `status`         | Meaning                                                          |
+|------------------|------------------------------------------------------------------|
+| `sent`           | A running turn was signalled to stop. It may not have ended yet. |
+| `no_active_turn` | No turn was running in that thread, or it was already stopping.  |
+
+As with `cancel_turn`, `sent` is not proof that the turn ended.
+
 #### `switch_model`
 
-Switch the active model for the agent session in the given channel.
-
-- **Busy turn:** delivers `ControlSignal::SwitchModel` over the per-turn oneshot,
-  which triggers the harness to cancel the current turn and requeue with the new model.
-  If the oneshot is already consumed (a prior cancel/interrupt is in flight), the
-  switch cannot land and the current turn is left to complete with the old model.
-- **Idle session:** validates the model against the cached catalog and, if valid,
-  invalidates and reapplies the agent's model config immediately.
+Changes the model the agent uses in a channel.
 
 ```json
 {
   "type":      "switch_model",
   "channelId": "<channel_uuid>",
-  "modelId":   "<model_identifier>"
+  "modelId":   "<model_id>",
+  "requestId": "<opaque_id>"
 }
 ```
+
+`channelId` and `modelId` are required; `requestId` is an optional string,
+echoed in every result for this command. If a turn is running, the agent stops
+it and runs its request again under the new model. If none is, the new model
+applies from the next turn. Like `cancel_turn`, the target is the whole
+channel.
+
+The first `control_result` frame, with `channelId` set, carries `type`,
+`status`, `modelId` and `requestId`:
+
+| `status`            | Meaning                                                             |
+|---------------------|---------------------------------------------------------------------|
+| `sent`              | A running turn was signalled; a later frame reports the outcome.    |
+| `turn_ending`       | The running turn was already stopping, so the switch did not land.  |
+| `switched`          | No turn was running; the next turn uses the new model.              |
+| `unsupported_model` | The agent's model list does not include `modelId`.                  |
+| `no_active_turn`    | The agent has no idle session in the channel.                       |
+| `ambiguous_target`  | The channel has more than one session.                              |
+
+After `sent`, the agent sends one more `control_result` with the same fields
+when it creates the session under the new model: `switched`,
+`unsupported_model`, or `failure` if the agent runtime rejected the model.
+After `switched`, the same session creation can still send `unsupported_model`
+or `failure`, when the agent had not yet learned its model list.
+
+#### `publish_project_owner_announcements`
+
+Asks the agent to sign and publish, as itself, git project announcements the
+owner prepared.
+
+```json
+{
+  "type":      "publish_project_owner_announcements",
+  "requestId": "<uuid>",
+  "announcements": [
+    {
+      "kind":      30617,
+      "content":   "",
+      "createdAt": 1777464041,
+      "tags":      [["d", "<project_id>"]]
+    }
+  ]
+}
+```
+
+`requestId` MUST be a UUID. `announcements` holds one or two event templates.
+Each template's `kind` MUST be 30617 or 30621 and its `tags` MUST include a
+non-empty `d` tag. `createdAt` is optional; the agent uses the current time
+when it is absent and rejects a value more than five minutes in the future. The
+agent publishes the templates in order and stops at the first failure.
+
+The result is a `control_result` telemetry frame with `channelId` null:
+
+```json
+{
+  "type":      "publish_project_owner_announcements",
+  "requestId": "<uuid>",
+  "status":    "ok",
+  "events":    [ { "...": "the signed events it published" } ],
+  "error":     null
+}
+```
+
+`status` is `ok` when every template was published, or `error`, with `error`
+describing the failure and `events` holding the events published before it.
 
 #### `permission_decision`
 
@@ -240,23 +385,7 @@ deadline)`, the harness fails the request closed (deny). The owner SHOULD respon
 before this deadline; the desktop MAY surface the deadline to the owner in the
 permission card UI.
 
-### `control_result` Telemetry
-
-After processing any control frame, the harness emits a `control_result` telemetry
-event to confirm receipt. This is an `acp_read`-style telemetry frame (kind =
-`control_result`) that carries a `payload` describing the outcome:
-
-**`cancel_turn`:**
-```json
-{ "type": "cancel_turn", "status": "sent" | "no_active_turn" }
-```
-
-**`switch_model`:**
-```json
-{ "type": "switch_model", "status": "sent" | "turn_ending" | "switched" | "unsupported_model" | "no_active_turn", "modelId": "..." }
-```
-
-**`permission_decision`:**
+The agent answers with a `control_result` telemetry frame:
 ```json
 {
   "type":         "permission_decision",
@@ -315,12 +444,31 @@ Relays SHOULD enforce a rate limit of 100 events/second per agent pubkey.
 Relays are RECOMMENDED to reject events whose `created_at` falls outside a ±5-minute
 freshness window to prevent replay of captured events.
 
+These rules apply on every transport that accepts events. A relay that accepts
+events over HTTP (`POST /events`) applies them there too, with the HTTP caller
+required to be `event.pubkey`.
+
+A REQ filter that can match kind 24200 is admitted only when every `#p` value is
+the subscriber's own pubkey, or, for a filter whose only `#p`-gated kind is 24200,
+an agent the subscriber owns. Ownership is the same relationship that authorizes
+publishing, confirmed by the relay. A relay MAY cap the agents named in such a
+filter, at no fewer than 64. One unauthorized filter closes the whole REQ with a
+`restricted:` reason. A filter that also names another `#p`-gated kind keeps the
+own-pubkey rule.
+
 ## Client Behavior
 
 Clients subscribe with:
 
 ```json
 {"kinds": [24200], "#p": ["<own_pubkey>"], "since": <now - 300>}
+```
+
+An owner that also receives the control frames sent to its agents adds filters
+that name those agents, at most 64 per filter:
+
+```json
+{"kinds": [24200], "#p": ["<agent_pubkey>", "..."], "since": <now - 300>}
 ```
 
 The `since` lookback of 300 seconds (5 minutes) allows recovery of recent frames
@@ -337,8 +485,8 @@ Clients SHOULD verify that the `agent` tag matches a known/trusted agent pubkey
 before decrypting.
 
 Clients SHOULD buffer events in a bounded ring buffer (RECOMMENDED maximum: 800 events).
-Clients MUST NOT request historical kind 24200 events beyond the 5-minute lookback
-window (no `since` further in the past, no `until`, no `ids` queries).
+Clients MUST NOT request historical kind 24200 events (no `since` earlier than the
+freshness window, no `until`, no `ids` queries).
 
 ## Security Considerations
 
@@ -434,7 +582,7 @@ of decrypted payloads and MUST NOT log them at INFO level or above.
 
 ---
 
-### 2. Control Event — `cancel_turn` frame
+### 2. Control Event — `cancel_thread_turn` frame
 
 **Wire event (encrypted):**
 
@@ -458,8 +606,33 @@ of decrypted payloads and MUST NOT log them at INFO level or above.
 
 ```json
 {
-  "type":      "cancel_turn",
-  "channelId": "52a85618-0f8f-4542-94ec-599e6e1c6f2e"
+  "type":         "cancel_thread_turn",
+  "channelId":    "52a85618-0f8f-4542-94ec-599e6e1c6f2e",
+  "threadRootId": "9f2c4e1a7b3d5f6081a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708",
+  "requestId":    "0b6f2d4e-8a1c-4f3e-9d2b-7c5a1e0f4b6d"
+}
+```
+
+---
+
+### 3. Telemetry Event — `control_result` for that cancel
+
+**Decrypted payload** (wire event shaped as in example 1):
+
+```json
+{
+  "seq":        43,
+  "timestamp":  "2026-04-29T12:00:42.120Z",
+  "kind":       "control_result",
+  "agentIndex": null,
+  "channelId":  "52a85618-0f8f-4542-94ec-599e6e1c6f2e",
+  "sessionId":  null,
+  "turnId":     null,
+  "payload": {
+    "type":      "cancel_thread_turn",
+    "status":    "sent",
+    "requestId": "0b6f2d4e-8a1c-4f3e-9d2b-7c5a1e0f4b6d"
+  }
 }
 ```
 

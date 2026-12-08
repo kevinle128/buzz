@@ -319,7 +319,7 @@ mod postgres_tests {
         let community_a = make_community(&pool).await;
         let community_b = make_community(&pool).await;
         let (workflow_id, _) =
-            crate::workflow::tests::postgres_tests::make_workflow_in(&pool, community_a).await;
+            crate::workflow::postgres_tests::make_workflow_in(&pool, community_a).await;
         let owner = Keys::generate();
         let owner_bytes = owner.public_key().to_bytes();
         db.ensure_user(community_b, &owner_bytes)

@@ -1,5 +1,5 @@
 CREATE TABLE workflow_runs (
-    community_id        UUID NOT NULL REFERENCES communities(id),
+    community_id        UUID NOT NULL,
     id                  UUID NOT NULL DEFAULT gen_random_uuid(),
     workflow_id         UUID NOT NULL,
     status              run_status NOT NULL DEFAULT 'pending',
@@ -22,8 +22,6 @@ CREATE TABLE workflow_runs (
         CHECK (cause_source IN ('event', 'schedule', 'webhook', 'manual')),
     CONSTRAINT workflow_runs_cause_pubkey_check
         CHECK (length(cause_pubkey) = 32),
-    FOREIGN KEY (community_id, workflow_id)
-        REFERENCES workflows (community_id, id) ON DELETE CASCADE,
     CONSTRAINT workflow_runs_idempotency_key_hash_len
         CHECK (idempotency_key_hash IS NULL OR octet_length(idempotency_key_hash) = 32),
     CONSTRAINT workflow_runs_payload_hash_len

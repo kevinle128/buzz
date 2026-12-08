@@ -8,6 +8,8 @@ pub mod allowlist;
 pub mod api_token;
 /// Relay-scoped archived identity persistence (NIP-IA).
 pub mod archived_identities;
+/// Per-community hash-chain audit log storage.
+pub mod audit_log;
 /// Channel lifecycle and metadata persistence.
 pub mod channel;
 /// Channel membership and roster persistence.
@@ -31,8 +33,12 @@ pub(crate) mod event_follow_up;
 mod event_hydration;
 /// Per-community NIP-FI issuer bindings.
 pub mod nip_fi_binding;
+/// Operator-global NIP-FI command replay seen-set and durable disconnect store.
+pub mod nip_fi_disconnect;
 /// Recent-first passes for newest-first `events` page reads.
 pub(crate) mod recent_pass;
+/// In-transaction parent checks for channel, user and relay-member references.
+pub(crate) mod reference_check;
 /// User-specific deletion submission and inventory preparation.
 pub mod user_deletion;
 /// Operator-global user restrictions and identity-lock primitives.
@@ -48,6 +54,8 @@ mod event_floor_postgres_tests;
 pub mod feed;
 /// Git repository name registry (NIP-34 kind:30617).
 pub mod git_repo;
+/// Channels missing their relay-signed discovery events (kinds 39000–39002).
+pub mod group_discovery;
 /// Deployment-wide leader election over session advisory locks.
 pub mod leader_lock;
 /// Compact viewer membership projections.
@@ -60,6 +68,8 @@ pub mod operator_listener;
 pub mod partition;
 /// Private signer-owned accessory read progress.
 pub mod personal_read;
+/// NIP-PM channel pin list persistence.
+pub mod pins;
 /// Buzz product-feedback sidecar persistence.
 pub mod product_feedback;
 /// Community-scoped push lease and durable wake-outbox persistence.
@@ -80,6 +90,18 @@ pub mod relay_operators;
 pub mod reminder;
 /// Replaceable-event persistence and coordinate locking.
 pub mod replaceable;
+/// NIP-SL schedule state and its conditional transitions.
+pub mod scheduled_send;
+/// Postgres full-text message and profile search.
+pub mod search;
+/// Queuing events stored before the search index existed.
+pub mod search_backfill;
+/// The deployment's search index generations: which index searches read.
+pub mod search_index;
+/// The durable queue between event admission and the search index.
+pub mod search_outbox;
+#[cfg(test)]
+mod search_outbox_postgres_tests;
 /// Durable completed snapshots from the isolated media-storage worker.
 pub mod storage_accounting;
 /// Thread metadata persistence.
@@ -109,10 +131,19 @@ mod legacy_channel_types_postgres_tests;
 mod unlisted_channels_postgres_tests;
 
 #[cfg(test)]
+mod admin_adds_postgres_tests;
+
+#[cfg(test)]
+mod named_only_channels_postgres_tests;
+
+#[cfg(test)]
 mod channel_name_postgres_tests;
 
 #[cfg(test)]
 mod admission_postgres_tests;
+
+#[cfg(test)]
+mod reference_check_postgres_tests;
 
 /// Durable NIP-FI verified-profile projection state.
 pub mod verified_profiles;

@@ -72,8 +72,9 @@ use crate::state::AppState;
 //
 // ## Relationship to Off and Shadow
 //
-// Off skips FI policy reads and enforcement. Shadow preserves optional-community
-// admission and enforces stored requirements. Enforce requires FI everywhere.
+// Off skips FI policy reads and enforcement. Shadow preserves admission for
+// communities whose effective policy is optional and enforces those stored
+// Required or inside the enforce-percent cohort. Enforce requires FI everywhere.
 //
 // ## What this guard checks (and does NOT check)
 //
@@ -146,6 +147,8 @@ const NIP_FI_EXEMPT_PREFIXES: &[&str] = &[
     "/favicon.svg",
     // Invite landing page (SPA) — subtree
     "/invite/",
+    // HTTPS front for buzz:// navigation links (SPA) — subtree
+    "/open/",
     // Git web GUI (SPA) — exact + subtree
     "/repos",
     // Internal HMAC/localhost control-plane endpoint for the pre-receive hook.
@@ -207,7 +210,7 @@ async fn nip_fi_assertion_guard(
                 community_id: uuid::Uuid::nil(),
                 mode,
                 required: mode.enforces(),
-                stored_required: false,
+                policy_required: false,
 
                 mapped: false,
             };
@@ -238,7 +241,7 @@ async fn nip_fi_assertion_guard(
             return response;
         }
     };
-    if policy.stored_required && state.nip_fi_deny_map.is_none() {
+    if policy.policy_required && state.nip_fi_deny_map.is_none() {
         return nip_fi_unavailable(&slot);
     }
     crate::nip_fi_policy::with_policy(
@@ -519,6 +522,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .post(api::operator::set_community_nip_fi_policy),
         )
         .route(
+            "/operator/communities/membership-policy",
+            get(api::operator::community_membership_policy)
+                .post(api::operator::set_community_membership_policy),
+        )
+        .route(
             "/operator/communities/transfer",
             post(api::operator::transfer_community),
         )
@@ -526,8 +534,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/operator/communities/invites",
             post(api::operator::mint_community_invite),
         )
-        // Relay invites: mint (owner/admin) + claim (membership-gate exempt)
-        .route("/api/invites", post(api::invites::mint_invite))
+        .route(
+            "/operator/communities/members",
+            get(api::operator::list_community_members).post(api::operator::write_community_member),
+        )
+        // Relay invites: mint/list (owner/admin), revoke (admin or creator) + claim (membership-gate exempt)
+        .route(
+            "/api/invites",
+            post(api::invites::mint_invite).get(api::invites::list_invites),
+        )
+        .route("/api/invites/revoke", post(api::invites::revoke_invite))
         .route("/api/join-policy", get(api::invites::join_policy))
         // Policy documents as standalone pages — desktop opens these in the
         // system browser instead of rendering the Markdown in-app.
@@ -747,8 +763,17 @@ fn is_invite_landing_path(path: &str) -> bool {
         .is_some_and(|code| !code.is_empty() && !code.contains('/'))
 }
 
+/// `/open/<rest>` is the HTTPS front for `buzz://<rest>`; the page decides
+/// which link forms it opens.
+fn is_open_link_path(path: &str) -> bool {
+    path.strip_prefix("/open/")
+        .is_some_and(|rest| !rest.is_empty())
+}
+
 fn should_serve_spa(path: &str, serve_git_web_gui: bool) -> bool {
-    is_invite_landing_path(path) || (serve_git_web_gui && is_git_web_gui_path(path))
+    is_invite_landing_path(path)
+        || is_open_link_path(path)
+        || (serve_git_web_gui && is_git_web_gui_path(path))
 }
 
 fn is_git_web_gui_path(path: &str) -> bool {
@@ -942,13 +967,15 @@ async fn nip11_or_ws_handler(
     // [FI-TRACE-DENY-SET]
     if let Some(assertion) = &nip_fi_assertion {
         if let Some(deny_map) = state.nip_fi_deny_map.as_deref() {
-            if crate::nip_fi_core::assertion_denied(deny_map, assertion, chrono::Utc::now()) {
+            if let Some(refusal) =
+                crate::nip_fi_core::assertion_denied(deny_map, assertion, chrono::Utc::now())
+            {
                 crate::nip_fi_shadow::record_denial(
                     "ws",
                     crate::nip_fi_shadow::enforce_label(&state, raw_host),
-                    crate::nip_fi_shadow::DENY_SET.by(assertion.asserted_key()),
+                    refusal,
                 );
-                return http_denial(buzz_auth::DenialClass::AuthorizationDenied).into_response();
+                return http_denial(refusal.class).into_response();
             }
         }
     }
@@ -1398,9 +1425,20 @@ mod tests {
     }
 
     #[test]
+    fn open_link_path_requires_a_nonempty_link() {
+        assert!(is_open_link_path("/open/message"));
+        assert!(is_open_link_path("/open/channel/general/abc"));
+        assert!(!is_open_link_path("/open/"));
+        assert!(!is_open_link_path("/open"));
+        assert!(!is_open_link_path("/opener/message"));
+    }
+
+    #[test]
     fn invite_is_always_served_but_git_gui_requires_opt_in() {
         assert!(should_serve_spa("/invite/payload.mac", false));
         assert!(should_serve_spa("/invite/payload.mac", true));
+        assert!(should_serve_spa("/open/message", false));
+        assert!(should_serve_spa("/open/message", true));
         assert!(!should_serve_spa("/", false));
         assert!(!should_serve_spa("/repos/example", false));
         assert!(should_serve_spa("/", true));
@@ -1428,9 +1466,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -1474,9 +1512,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -2666,7 +2704,9 @@ mod tests {
         // Enforce that is the startup-race condition that must return 503 for
         // a token-carrying request.
         config.nip_fi = NipFiRelayConfig {
+            enforce_percent: 0,
             profile_policies: Vec::new(),
+            accept_shadow_disconnects: false,
             source: Default::default(),
             mode,
             registry: IssuerRegistry::new(),
@@ -2674,6 +2714,8 @@ mod tests {
             max_connection_lifetime_secs: 3600,
             command_configs: Vec::new(),
             communities: crate::nip_fi_core::test_support::any_host("https://relay.example"),
+            max_retained_disconnect_records_per_issuer:
+                buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
         };
 
         // Unreachable database: port 1 refuses every connection, so each
@@ -2692,9 +2734,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -3052,6 +3094,9 @@ mod tests {
 
     #[path = "policy_sweep_postgres_tests.rs"]
     mod policy_sweep;
+
+    #[path = "members_only_postgres_tests.rs"]
+    mod members_only;
 
     // ── F6: document fallback (postgres-only) ───────────────────────────────────
     //
@@ -3470,8 +3515,9 @@ mod tests {
                     .expect("pubsub manager"),
             );
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let audit = buzz_audit::AuditService::new(pool.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -3878,6 +3924,8 @@ mod tests {
         // SPA / assets
         assert!(is_exempt("/assets/main.js"));
         assert!(is_exempt("/invite/abc"));
+        assert!(is_exempt("/open/message"));
+        assert!(!is_exempt("/opener"), "/opener must not match /open/");
         assert!(is_exempt("/repos"));
         assert!(is_exempt("/repos/owner/name"));
     }
@@ -3942,6 +3990,10 @@ mod tests {
             !is_exempt("/api/new-feature/data"),
             "newly added unclassified path must default to NOT exempt; \
              if this fails, NIP_FI_EXEMPT_PREFIXES has an overly broad entry"
+        );
+        assert!(
+            !is_exempt("/api/invites/revoke"),
+            "POST /api/invites/revoke must be protected"
         );
         assert!(
             !is_exempt("/api/invites/new-endpoint"),
@@ -4052,9 +4104,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -4151,9 +4203,10 @@ mod tests {
                     .await
                     .expect("pubsub manager"),
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -4526,7 +4579,9 @@ mod tests {
         };
 
         config.nip_fi = NipFiRelayConfig {
+            enforce_percent: 0,
             profile_policies: Vec::new(),
+            accept_shadow_disconnects: false,
             source: Default::default(),
             mode: NipFiMode::Enforce,
             registry: {
@@ -4538,6 +4593,8 @@ mod tests {
             command_configs: vec![],
             communities: crate::nip_fi_core::test_support::any_host(DENY_TEST_AUD),
             max_connection_lifetime_secs: 3600,
+            max_retained_disconnect_records_per_issuer:
+                buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
         };
 
         // 100ms acquire timeout: the port-1 stub must fail fast instead of
@@ -4553,9 +4610,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -4613,7 +4670,7 @@ mod tests {
         ));
         let until = chrono::Utc::now() + chrono::Duration::seconds(3600);
         let merge_result =
-            deny_map.merge_cross_pod_deny(DENY_TEST_ISS, denied_key, until, chrono::Utc::now());
+            deny_map.merge_cross_pod_deny(DENY_TEST_ISS, denied_key, until, chrono::Utc::now);
         assert!(
             matches!(merge_result, buzz_auth::CrossPodMergeResult::Merged),
             "deny entry must be inserted for test setup"
@@ -4692,6 +4749,30 @@ mod tests {
             status, expected,
             "WS admission for a key NOT in the deny map must reach the no-map downstream outcome"
         );
+    }
+
+    /// While the deny map restores, the upgrade is refused
+    /// 503 `authorization unavailable`, for a revoked key and an unknown one.
+    #[tokio::test]
+    async fn restoring_deny_map_refuses_ws_admission_as_unavailable() {
+        let denied_key = nostr::Keys::generate().public_key();
+        for key in [denied_key, nostr::Keys::generate().public_key()] {
+            let state = nip_fi_deny_state(&denied_key).await;
+            state
+                .nip_fi_deny_map
+                .as_deref()
+                .expect("deny map")
+                .begin_restore();
+            let bearer = format!("Bearer {}", mint_deny_test_token(&key.to_hex()));
+            let resp =
+                nip_fi_gate_response(state, "/", Some("Nostr-Federated-Identity"), Some(&bearer))
+                    .await;
+            assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(resp.into_body(), 64)
+                .await
+                .expect("body");
+            assert_eq!(body.as_ref(), b"authorization unavailable\n");
+        }
     }
 
     #[tokio::test]
@@ -5111,6 +5192,38 @@ mod tests {
         );
         let resp = nip_fi_gate_response(state, "/health", None, None).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(verifier.calls(), 0);
+    }
+
+    // Pins: the `/open/` link front is public. With a web bundle, a request
+    // carrying no assertion gets the SPA document; a bare `/open/` does not.
+    // Mutation: dropping `/open/` from `NIP_FI_EXEMPT_PREFIXES` turns the 200
+    // into 401; dropping it from `should_serve_spa` turns it into 404.
+    #[tokio::test]
+    async fn open_link_front_is_public_under_enforce() {
+        let web_dir = tempfile::tempdir().unwrap();
+        write_bundle(web_dir.path());
+        let (state, verifier) = guard_state_with(Ok(None)).await;
+        let mut state = (*state).clone();
+        let mut config = (*state.config).clone();
+        config.web_dir = Some(web_dir.path().to_path_buf());
+        state.config = Arc::new(config);
+        let state = Arc::new(state);
+        for (path, status) in [
+            (
+                "/open/message?channel=general&id=abc",
+                axum::http::StatusCode::OK,
+            ),
+            ("/open/channel/general", axum::http::StatusCode::OK),
+            ("/open/", axum::http::StatusCode::NOT_FOUND),
+        ] {
+            let resp = nip_fi_gate_response(state.clone(), path, None, None).await;
+            let (actual, body) = status_and_body(resp).await;
+            assert_eq!(actual, status, "{path}");
+            if status == axum::http::StatusCode::OK {
+                assert_eq!(body, b"<!doctype html>", "{path}");
+            }
+        }
         assert_eq!(verifier.calls(), 0);
     }
 
