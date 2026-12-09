@@ -13,4 +13,4 @@ resources:
 images:
   - name: ghcr.io/kevinle128/buzz-relay
     newName: "ghcr.io/kevinle128/buzz-relay"
-    newTag: "f560c71"
+    newTag: "ef6b351"
