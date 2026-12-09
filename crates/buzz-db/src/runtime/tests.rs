@@ -1,6 +1,6 @@
 use super::*;
 use crate::test_support::ScratchDb;
-use crate::{relay_members, thread};
+use crate::{relay_members, thread, Scope};
 use buzz_core::CommunityId;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use sqlx::{Connection, PgPool};
@@ -120,11 +120,13 @@ async fn event_write_transaction_preserves_legacy_acquisition_metrics() {
     let _guard = metrics::set_default_local_recorder(&recorder);
 
     let result = db
-        .begin_event_write_transaction(CommunityId::from_uuid(Uuid::new_v4()))
+        .begin_event_write_transaction(crate::WriteScope::Community(CommunityId::from_uuid(
+            Uuid::new_v4(),
+        )))
         .await;
     assert!(matches!(
-        result,
-        Err(DbError::Sqlx(sqlx::Error::PoolClosed))
+        result.as_ref().err().and_then(DbError::driver),
+        Some(sqlx::Error::PoolClosed)
     ));
 
     let counters = snapshotter
@@ -201,13 +203,13 @@ async fn community_write_transaction_compatibility_metrics_are_limited_to_legacy
 
     let direct = begin_community_event_write_transaction(
         &db.pool,
-        community,
+        crate::WriteScope::Community(community),
         observability::WriterOperation::EventWrite,
     )
     .await;
     assert!(matches!(
-        direct,
-        Err(DbError::Sqlx(sqlx::Error::PoolClosed))
+        direct.as_ref().err().and_then(DbError::driver),
+        Some(sqlx::Error::PoolClosed)
     ));
     assert_eq!(
         legacy_acquisition_count(&snapshotter.snapshot().into_vec()),
@@ -215,10 +217,12 @@ async fn community_write_transaction_compatibility_metrics_are_limited_to_legacy
         "typed-only tenant-local chokepoint must not emit legacy compatibility metrics"
     );
 
-    let legacy = db.begin_event_write_transaction(community).await;
+    let legacy = db
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
+        .await;
     assert!(matches!(
-        legacy,
-        Err(DbError::Sqlx(sqlx::Error::PoolClosed))
+        legacy.as_ref().err().and_then(DbError::driver),
+        Some(sqlx::Error::PoolClosed)
     ));
     assert_eq!(
         legacy_acquisition_count(&snapshotter.snapshot().into_vec()),
@@ -428,316 +432,6 @@ async fn make_community(pool: &PgPool) -> Uuid {
         .await
         .expect("insert community");
     id
-}
-
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn migration_schema_database_guard_covers_legacy_writer_and_nip09_deletion() {
-    use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
-
-    let db = setup_db().await;
-    let community = CommunityId::from_uuid(make_community(&db.pool).await);
-    let keys = Keys::generate();
-    let d_tag = format!("read-state:{}", "b".repeat(32));
-    let tags = vec![
-        Tag::parse(["d", d_tag.as_str()]).expect("d tag"),
-        Tag::parse(["t", "read-state"]).expect("t tag"),
-    ];
-    let base = Timestamp::now().as_secs();
-    let a = EventBuilder::new(Kind::Custom(buzz_core::kind::KIND_READ_STATE as u16), "A")
-        .tags(tags.clone())
-        .custom_created_at(Timestamp::from(base))
-        .sign_with_keys(&keys)
-        .expect("sign A");
-    let x = EventBuilder::new(Kind::Custom(buzz_core::kind::KIND_READ_STATE as u16), "X")
-        .tags(tags.clone())
-        .custom_created_at(Timestamp::from(base + 1))
-        .sign_with_keys(&keys)
-        .expect("sign X");
-    let b = EventBuilder::new(Kind::Custom(buzz_core::kind::KIND_READ_STATE as u16), "B")
-        .tags(tags.clone())
-        .custom_created_at(Timestamp::from(base + 2))
-        .sign_with_keys(&keys)
-        .expect("sign B");
-    let c = EventBuilder::new(Kind::Custom(buzz_core::kind::KIND_READ_STATE as u16), "C")
-        .tags(tags)
-        .custom_created_at(Timestamp::from(base + 3))
-        .sign_with_keys(&keys)
-        .expect("sign C");
-
-    async fn legacy_insert(
-        pool: &PgPool,
-        community: CommunityId,
-        event: &nostr::Event,
-        d_tag: &str,
-    ) -> std::result::Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
-        sqlx::query(
-                "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, d_tag) \
-                 VALUES ($1, $2, $3, to_timestamp($4), $5, $6, $7, $8, NOW(), $9) ON CONFLICT DO NOTHING",
-            )
-            .bind(community.as_uuid())
-            .bind(event.id.as_bytes().as_slice())
-            .bind(event.pubkey.to_bytes())
-            .bind(event.created_at.as_secs() as f64)
-            .bind(buzz_core::kind::KIND_READ_STATE as i32)
-            .bind(serde_json::to_value(&event.tags).expect("serialize tags"))
-            .bind(&event.content)
-            .bind(event.sig.serialize().as_slice())
-            .bind(d_tag)
-            .execute(pool)
-            .await
-    }
-
-    legacy_insert(&db.pool, community, &a, &d_tag)
-        .await
-        .expect("legacy insert A");
-    let duplicate = legacy_insert(&db.pool, community, &a, &d_tag)
-        .await
-        .expect("legacy duplicate A remains idempotent");
-    assert_eq!(duplicate.rows_affected(), 0);
-
-    sqlx::query(
-        "INSERT INTO event_mentions \
-                 (community_id, pubkey_hex, event_id, event_created_at, event_kind) \
-             VALUES ($1, $2, $3, to_timestamp($4), 30078)",
-    )
-    .bind(community.as_uuid())
-    .bind("c".repeat(64))
-    .bind(a.id.as_bytes().as_slice())
-    .bind(a.created_at.as_secs() as f64)
-    .execute(&db.pool)
-    .await
-    .expect("insert live mention");
-
-    // Emulate the pre-PR replacement path after migration 0007: soft-delete
-    // the live row, then insert B without any application watermark write.
-    sqlx::query(
-            "UPDATE events SET deleted_at=NOW() \
-             WHERE community_id=$1 AND kind=30078 AND pubkey=$2 AND d_tag=$3 AND deleted_at IS NULL",
-        )
-        .bind(community.as_uuid())
-        .bind(keys.public_key().to_bytes())
-        .bind(&d_tag)
-        .execute(&db.pool)
-        .await
-        .expect("legacy soft-delete A");
-    let mentions_after_delete: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM event_mentions WHERE community_id=$1 AND event_id=$2",
-    )
-    .bind(community.as_uuid())
-    .bind(a.id.as_bytes().as_slice())
-    .fetch_one(&db.pool)
-    .await
-    .expect("count mentions after delete");
-    assert_eq!(mentions_after_delete, 0);
-
-    let stale_mention = sqlx::query(
-        "INSERT INTO event_mentions \
-                 (community_id, pubkey_hex, event_id, event_created_at, event_kind) \
-             VALUES ($1, $2, $3, to_timestamp($4), 30078)",
-    )
-    .bind(community.as_uuid())
-    .bind("d".repeat(64))
-    .bind(a.id.as_bytes().as_slice())
-    .bind(a.created_at.as_secs() as f64)
-    .execute(&db.pool)
-    .await
-    .expect("stale post-commit mention is skipped");
-    assert_eq!(stale_mention.rows_affected(), 0);
-
-    legacy_insert(&db.pool, community, &b, &d_tag)
-        .await
-        .expect("legacy insert B");
-    let duplicate_b = legacy_insert(&db.pool, community, &b, &d_tag)
-        .await
-        .expect("live duplicate B is skipped");
-    assert_eq!(duplicate_b.rows_affected(), 0);
-
-    sqlx::query(
-        "INSERT INTO event_mentions \
-                 (community_id, pubkey_hex, event_id, event_created_at, event_kind) \
-             VALUES ($1, $2, $3, to_timestamp($4), 30078)",
-    )
-    .bind(community.as_uuid())
-    .bind("e".repeat(64))
-    .bind(b.id.as_bytes().as_slice())
-    .bind(b.created_at.as_secs() as f64)
-    .execute(&db.pool)
-    .await
-    .expect("insert B mention");
-
-    // Exercise the new Rust hard-delete path independently. An in-flight
-    // mention holds KEY SHARE on B, so replacement by C must block, then
-    // complete after the mention commits and remove both B and its mention.
-    let mut rust_mention_tx = db
-        .pool
-        .begin()
-        .await
-        .expect("begin Rust mention transaction");
-    sqlx::query(
-        "INSERT INTO event_mentions \
-                 (community_id, pubkey_hex, event_id, event_created_at, event_kind) \
-             VALUES ($1, $2, $3, to_timestamp($4), 30078) ON CONFLICT DO NOTHING",
-    )
-    .bind(community.as_uuid())
-    .bind("e".repeat(64))
-    .bind(b.id.as_bytes().as_slice())
-    .bind(b.created_at.as_secs() as f64)
-    .execute(&mut *rust_mention_tx)
-    .await
-    .expect("hold B live-event key-share lock");
-
-    let replace_db = db.clone();
-    let replace_d_tag = d_tag.clone();
-    let replace_c = c.clone();
-    let replace_task = tokio::spawn(async move {
-        replace_db
-            .replace_parameterized_event(community, &replace_c, &replace_d_tag, None)
-            .await
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert!(
-        !replace_task.is_finished(),
-        "Rust hard delete should wait for mention lock"
-    );
-    rust_mention_tx
-        .commit()
-        .await
-        .expect("release Rust mention lock");
-    let replaced = tokio::time::timeout(std::time::Duration::from_secs(2), replace_task)
-        .await
-        .expect("Rust hard delete deadlocked with mention insert")
-        .expect("replacement task panicked")
-        .expect("replace B with C");
-    assert!(replaced.1, "C must replace B");
-    let b_mentions: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM event_mentions WHERE community_id=$1 AND event_id=$2",
-    )
-    .bind(community.as_uuid())
-    .bind(b.id.as_bytes().as_slice())
-    .fetch_one(&db.pool)
-    .await
-    .expect("count B mentions after Rust replacement");
-    assert_eq!(b_mentions, 0);
-
-    sqlx::query(
-        "INSERT INTO event_mentions \
-                 (community_id, pubkey_hex, event_id, event_created_at, event_kind) \
-             VALUES ($1, $2, $3, to_timestamp($4), 30078)",
-    )
-    .bind(community.as_uuid())
-    .bind("f".repeat(64))
-    .bind(c.id.as_bytes().as_slice())
-    .bind(c.created_at.as_secs() as f64)
-    .execute(&db.pool)
-    .await
-    .expect("insert C mention");
-
-    // Exercise legacy UPDATE-trigger deletion with the same barrier. While
-    // deletion waits on C's KEY SHARE lock, an exact replay must already be
-    // a zero-row trigger no-op; it must not wait for deletion or resurrect C.
-    let mut legacy_mention_tx = db
-        .pool
-        .begin()
-        .await
-        .expect("begin legacy mention transaction");
-    sqlx::query(
-        "INSERT INTO event_mentions \
-                 (community_id, pubkey_hex, event_id, event_created_at, event_kind) \
-             VALUES ($1, $2, $3, to_timestamp($4), 30078) ON CONFLICT DO NOTHING",
-    )
-    .bind(community.as_uuid())
-    .bind("f".repeat(64))
-    .bind(c.id.as_bytes().as_slice())
-    .bind(c.created_at.as_secs() as f64)
-    .execute(&mut *legacy_mention_tx)
-    .await
-    .expect("hold C live-event key-share lock");
-
-    let delete_pool = db.pool.clone();
-    let delete_pubkey = keys.public_key().to_bytes();
-    let delete_d_tag = d_tag.clone();
-    let delete_task = tokio::spawn(async move {
-        sqlx::query(
-                "UPDATE events SET deleted_at=NOW() \
-                 WHERE community_id=$1 AND kind=30078 AND pubkey=$2 AND d_tag=$3 AND deleted_at IS NULL",
-            )
-            .bind(community.as_uuid())
-            .bind(delete_pubkey)
-            .bind(delete_d_tag)
-            .execute(&delete_pool)
-            .await
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert!(
-        !delete_task.is_finished(),
-        "legacy delete should wait for mention lock"
-    );
-
-    let replay_while_delete_waits = legacy_insert(&db.pool, community, &c, &d_tag)
-        .await
-        .expect("concurrent exact C replay is skipped");
-    assert_eq!(replay_while_delete_waits.rows_affected(), 0);
-
-    legacy_mention_tx
-        .commit()
-        .await
-        .expect("release legacy mention lock");
-    tokio::time::timeout(std::time::Duration::from_secs(2), delete_task)
-        .await
-        .expect("legacy delete deadlocked with mention insert")
-        .expect("delete task panicked")
-        .expect("legacy NIP-09 delete C");
-
-    let payloads: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM events WHERE community_id=$1 AND kind=30078 AND pubkey=$2 AND d_tag=$3",
-        )
-        .bind(community.as_uuid())
-        .bind(keys.public_key().to_bytes())
-        .bind(&d_tag)
-        .fetch_one(&db.pool)
-        .await
-        .expect("count retained payloads");
-    assert_eq!(
-        payloads, 0,
-        "legacy soft deletes must not retain NIP-RS payloads"
-    );
-
-    // Opposite commit order: deletion has committed before exact replay.
-    // Equality remains an observable zero-row no-op, never a resurrection.
-    let replay_c = legacy_insert(&db.pool, community, &c, &d_tag)
-        .await
-        .expect("post-delete exact C replay is skipped");
-    assert_eq!(replay_c.rows_affected(), 0);
-    let payloads_after_exact_replay: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM events WHERE community_id=$1 AND kind=30078 AND pubkey=$2 AND d_tag=$3",
-        )
-        .bind(community.as_uuid())
-        .bind(keys.public_key().to_bytes())
-        .bind(&d_tag)
-        .fetch_one(&db.pool)
-        .await
-        .expect("count payloads after exact replay");
-    assert_eq!(payloads_after_exact_replay, 0);
-
-    let replay = legacy_insert(&db.pool, community, &x, &d_tag).await;
-    assert!(
-        replay.is_err(),
-        "database guard must reject A < X < C replay"
-    );
-
-    let watermark: (chrono::DateTime<chrono::Utc>, Vec<u8>) = sqlx::query_as(
-        "SELECT created_at, event_id FROM parameterized_event_watermarks \
-             WHERE community_id=$1 AND kind=30078 AND pubkey=$2 AND d_tag=$3",
-    )
-    .bind(community.as_uuid())
-    .bind(keys.public_key().to_bytes())
-    .bind(&d_tag)
-    .fetch_one(&db.pool)
-    .await
-    .expect("read C watermark");
-    assert_eq!(watermark.0.timestamp(), base as i64 + 3);
-    assert_eq!(watermark.1, c.id.as_bytes().as_slice());
 }
 
 #[tokio::test]
@@ -1073,9 +767,9 @@ async fn match_nothing_reads_take_no_connection() {
 
     for (case, q) in &empty_pages {
         let results = [
-            db.query_events(q).await,
-            db.query_events_routed("test", q).await,
-            db.query_events_routed_bounded("test", q).await,
+            db.query_events(q.scope(), q).await,
+            db.query_events_routed(q.scope(), "test", q).await,
+            db.query_events_routed_bounded(q.scope(), "test", q).await,
         ];
         for (entry, result) in ["writer", "routed", "routed bounded"].iter().zip(results) {
             let events = result.unwrap_or_else(|e| panic!("{case} via {entry}: {e}"));
@@ -1084,9 +778,9 @@ async fn match_nothing_reads_take_no_connection() {
     }
     for (case, q) in &invalid {
         let results = [
-            db.query_events(q).await,
-            db.query_events_routed("test", q).await,
-            db.query_events_routed_bounded("test", q).await,
+            db.query_events(q.scope(), q).await,
+            db.query_events_routed(q.scope(), "test", q).await,
+            db.query_events_routed_bounded(q.scope(), "test", q).await,
         ];
         for (entry, result) in ["writer", "routed", "routed bounded"].iter().zip(results) {
             assert!(
@@ -1101,13 +795,107 @@ async fn match_nothing_reads_take_no_connection() {
         acquiring_roles()
     );
 
-    db.query_events_routed("test", &page(1))
+    db.query_events_routed(Scope::Community(community), "test", &page(1))
         .await
         .expect_err("a real page needs the (unreachable) pools");
     assert_eq!(
         acquiring_roles(),
         ["reader", "writer"].map(str::to_owned).into(),
         "the control must have tried the reader, then the writer"
+    );
+}
+
+/// Routed reads naming NIP-SL schedule kinds (`30360` or `30361`) must pin
+/// directly to the writer pool without touching the reader pool across all
+/// three routed entry points (`query_events_routed`,
+/// `query_events_routed_bounded`, and `count_events_routed`), while a normal
+/// kind (`9`) still routes through the reader first.
+#[tokio::test]
+async fn schedule_kind_routed_reads_skip_reader_pool() {
+    use buzz_core::kind::{KIND_SCHEDULE_INSTRUCTION, KIND_SCHEDULE_STATUS};
+    use metrics_util::debugging::DebuggingRecorder;
+
+    let dead_pool = || {
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused") // sadscan:disable np.postgres.1
+            .expect("lazy pool")
+    };
+    let mut db = Db::from_pools(dead_pool(), dead_pool());
+    db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(3600)));
+    db.fence().force_open_for_tests(chrono::Utc::now());
+    let community = CommunityId::from_uuid(Uuid::new_v4());
+
+    let query_for = |kinds: Vec<i32>| {
+        let mut q = EventQuery::for_community(community);
+        q.kinds = Some(kinds);
+        q.limit = Some(1);
+        q
+    };
+
+    for (label, kinds) in [
+        ("instruction", vec![KIND_SCHEDULE_INSTRUCTION as i32]),
+        ("status", vec![KIND_SCHEDULE_STATUS as i32]),
+        ("mixed", vec![9, KIND_SCHEDULE_INSTRUCTION as i32]),
+    ] {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let q = query_for(kinds);
+
+        db.query_events_routed(q.scope(), "test", &q)
+            .await
+            .expect_err("dead writer pool must fail");
+        db.query_events_routed_bounded(q.scope(), "test", &q)
+            .await
+            .expect_err("dead writer pool must fail");
+        db.count_events_routed(q.scope(), "test", &q)
+            .await
+            .expect_err("dead writer pool must fail");
+
+        let roles: std::collections::BTreeSet<_> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, _, _, _)| key.key().name() == "buzz_db_pool_acquire_attempts_total")
+            .filter_map(|(key, _, _, _)| {
+                key.key()
+                    .labels()
+                    .find(|label| label.key() == "pool_role")
+                    .map(|label| label.value().to_owned())
+            })
+            .collect();
+        assert_eq!(
+            roles,
+            ["writer"].map(str::to_owned).into(),
+            "{label} routed reads must pin directly to writer without trying reader"
+        );
+    }
+
+    // Control: a non-schedule kind still attempts the reader first.
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let control = query_for(vec![9]);
+    db.query_events_routed(control.scope(), "test", &control)
+        .await
+        .expect_err("dead pools must fail");
+    let control_roles: std::collections::BTreeSet<_> = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, _, _, _)| key.key().name() == "buzz_db_pool_acquire_attempts_total")
+        .filter_map(|(key, _, _, _)| {
+            key.key()
+                .labels()
+                .find(|label| label.key() == "pool_role")
+                .map(|label| label.value().to_owned())
+        })
+        .collect();
+    assert_eq!(
+        control_roles,
+        ["reader", "writer"].map(str::to_owned).into(),
+        "control kind:9 read must try reader before falling back to writer"
     );
 }
 
@@ -1283,11 +1071,42 @@ async fn connect_read_pool_is_lazy_and_independently_sized() {
 fn reader_min_connections_is_a_fifth_of_max_with_a_floor_of_one() {
     for (max, min) in [(1, 1), (4, 1), (5, 1), (9, 1), (10, 2), (50, 10), (100, 20)] {
         assert_eq!(
-            Db::reader_min_connections(max),
+            Db::reader_min_connections(max, None),
             min,
             "max_connections={max}"
         );
     }
+}
+
+/// A configured reader floor replaces the fifth, never zero, and never
+/// above the ceiling.
+#[test]
+fn configured_reader_min_connections_is_capped_at_the_ceiling() {
+    for (max, configured, min) in [(40, 30, 30), (40, 40, 40), (40, 90, 40), (40, 0, 1)] {
+        assert_eq!(
+            Db::reader_min_connections(max, Some(configured)),
+            min,
+            "max_connections={max} configured={configured}"
+        );
+    }
+}
+
+/// The relay's reader pool applies the configured floor and lifetime
+/// ceiling (the production `connect_read_pool` seam, not a helper).
+#[tokio::test]
+async fn read_pool_applies_configured_floor_and_lifetime() {
+    let config = DbConfig {
+        read_min_connections: Some(12),
+        max_lifetime_secs: 900,
+        ..DbConfig::default()
+    };
+    let pool = Db::connect_read_pool(&config, "postgres://u@127.0.0.1:1/db", 40)
+        .expect("lazy reader pool");
+    assert_eq!(pool.options().get_min_connections(), 12);
+    assert_eq!(
+        pool.options().get_max_lifetime(),
+        Some(std::time::Duration::from_secs(900))
+    );
 }
 
 /// Channel window: head fetch (no cursor) reads the WRITER; cursor pages
@@ -1331,7 +1150,7 @@ async fn channel_window_routes_head_to_writer_and_cursor_pages_to_replica() {
 
     // Head fetch (cursor: None) → writer: sees `fresh`, never `marker`.
     let head = db
-        .get_channel_window(cid, channel, 2, None, None)
+        .get_channel_window(Scope::Channel(cid, channel), 2, None, None)
         .await
         .expect("head window");
     let head_contents: Vec<String> = head
@@ -1348,7 +1167,7 @@ async fn channel_window_routes_head_to_writer_and_cursor_pages_to_replica() {
     // Cursor page → replica: sees `marker`, never `fresh`.
     let cursor = head.next_cursor.expect("has_more implies next_cursor");
     let page2 = db
-        .get_channel_window(cid, channel, 10, Some(cursor), None)
+        .get_channel_window(Scope::Channel(cid, channel), 10, Some(cursor), None)
         .await
         .expect("cursor window");
     let page2_contents: Vec<String> = page2
@@ -1402,7 +1221,7 @@ async fn replica_window_failure_falls_back_to_writer() {
     let cid = CommunityId::from_uuid(community);
 
     let head = db
-        .get_channel_window(cid, channel, 1, None, None)
+        .get_channel_window(Scope::Channel(cid, channel), 1, None, None)
         .await
         .expect("head window");
     let cursor = head.next_cursor.expect("has_more implies next_cursor");
@@ -1410,7 +1229,7 @@ async fn replica_window_failure_falls_back_to_writer() {
     // Guard against a vacuous pass: the cursor page must actually be
     // replica-eligible before we break the replica.
     let healthy = db
-        .get_channel_window(cid, channel, 10, Some(cursor.clone()), None)
+        .get_channel_window(Scope::Channel(cid, channel), 10, Some(cursor.clone()), None)
         .await
         .expect("healthy cursor window");
     assert!(
@@ -1429,7 +1248,7 @@ async fn replica_window_failure_falls_back_to_writer() {
         .expect("drop replica events");
 
     let page = db
-        .get_channel_window(cid, channel, 10, Some(cursor), None)
+        .get_channel_window(Scope::Channel(cid, channel), 10, Some(cursor), None)
         .await
         .expect("replica failure must fall back to the writer, not error");
     let contents: Vec<&str> = page
@@ -1481,14 +1300,20 @@ async fn replica_thread_failure_falls_back_to_writer() {
     let cid = CommunityId::from_uuid(community);
 
     let page1 = db
-        .get_thread_replies(cid, root.id.as_bytes(), Some(10), 2, None)
+        .get_thread_replies(Scope::Community(cid), root.id.as_bytes(), Some(10), 2, None)
         .await
         .expect("head page");
     let cur = thread_cursor(page1.last().expect("page 1 non-empty"));
 
     // Healthy: the full page after r2 is the replica's [ghost].
     let healthy = db
-        .get_thread_replies(cid, root.id.as_bytes(), Some(10), 1, Some(&cur))
+        .get_thread_replies(
+            Scope::Community(cid),
+            root.id.as_bytes(),
+            Some(10),
+            1,
+            Some(&cur),
+        )
         .await
         .expect("healthy replica page");
     assert_eq!(
@@ -1502,7 +1327,13 @@ async fn replica_thread_failure_falls_back_to_writer() {
         .expect("drop replica events");
 
     let page = db
-        .get_thread_replies(cid, root.id.as_bytes(), Some(10), 1, Some(&cur))
+        .get_thread_replies(
+            Scope::Community(cid),
+            root.id.as_bytes(),
+            Some(10),
+            1,
+            Some(&cur),
+        )
         .await
         .expect("replica failure must fall back to the writer, not error");
     assert_eq!(
@@ -1549,12 +1380,12 @@ async fn read_session_degrades_to_writer_when_replica_connection_dies() {
     let cid = CommunityId::from_uuid(community);
 
     let head = db
-        .get_channel_window(cid, channel, 1, None, None)
+        .get_channel_window(Scope::Channel(cid, channel), 1, None, None)
         .await
         .expect("head window");
     let cursor = head.next_cursor.expect("has_more implies next_cursor");
     let (_window, mut session) = db
-        .get_channel_window_with_session(cid, channel, 10, Some(cursor), None)
+        .get_channel_window_with_session(Scope::Channel(cid, channel), 10, Some(cursor), None)
         .await
         .expect("routed cursor window");
     assert!(
@@ -1629,12 +1460,17 @@ async fn history_permit_follows_the_read_session_and_a_full_gate_rejects() {
     );
 
     let head = db
-        .get_channel_window(cid, channel, 1, None, None)
+        .get_channel_window(Scope::Channel(cid, channel), 1, None, None)
         .await
         .expect("head window");
     let cursor = head.next_cursor.expect("has_more implies next_cursor");
     let (_window, session) = db
-        .get_channel_window_with_session(cid, channel, 10, Some(cursor.clone()), None)
+        .get_channel_window_with_session(
+            Scope::Channel(cid, channel),
+            10,
+            Some(cursor.clone()),
+            None,
+        )
         .await
         .expect("routed cursor window");
     assert!(session.is_replica(), "fixture must route to the replica");
@@ -1659,13 +1495,18 @@ async fn history_permit_follows_the_read_session_and_a_full_gate_rejects() {
     let started = Instant::now();
     let rejected = {
         let _guard = metrics::set_default_local_recorder(&recorder);
-        db.get_channel_window_with_session(cid, channel, 10, Some(cursor.clone()), None)
-            .await
+        db.get_channel_window_with_session(
+            Scope::Channel(cid, channel),
+            10,
+            Some(cursor.clone()),
+            None,
+        )
+        .await
     }
     .err()
     .expect("a full gate must reject the history read");
     assert!(
-        matches!(rejected, DbError::Sqlx(sqlx::Error::PoolTimedOut)),
+        matches!(rejected.driver(), Some(sqlx::Error::PoolTimedOut)),
         "the rejection must be the retryable pool timeout; got {rejected:?}"
     );
     assert!(
@@ -1698,7 +1539,12 @@ async fn history_permit_follows_the_read_session_and_a_full_gate_rejects() {
     drop(session);
     assert_eq!(db.history_reads.available(), 1);
     let (_window, session) = db
-        .get_channel_window_with_session(cid, channel, 10, Some(cursor.clone()), None)
+        .get_channel_window_with_session(
+            Scope::Channel(cid, channel),
+            10,
+            Some(cursor.clone()),
+            None,
+        )
         .await
         .expect("a released permit admits the next read");
     assert!(session.is_replica());
@@ -1709,22 +1555,32 @@ async fn history_permit_follows_the_read_session_and_a_full_gate_rejects() {
     // An operator lowering the cap at runtime holds new reads to the new
     // limit while one is in flight, and raising it readmits them.
     let (_window, held) = db
-        .get_channel_window_with_session(cid, channel, 10, Some(cursor.clone()), None)
+        .get_channel_window_with_session(
+            Scope::Channel(cid, channel),
+            10,
+            Some(cursor.clone()),
+            None,
+        )
         .await
         .expect("routed cursor window");
     assert_eq!(db.history_read_gate().set_limit(1), 1);
     let rejected = db
-        .get_channel_window_with_session(cid, channel, 10, Some(cursor.clone()), None)
+        .get_channel_window_with_session(
+            Scope::Channel(cid, channel),
+            10,
+            Some(cursor.clone()),
+            None,
+        )
         .await
         .err()
         .expect("a lowered cap must reject the next history read");
     assert!(
-        matches!(rejected, DbError::Sqlx(sqlx::Error::PoolTimedOut)),
+        matches!(rejected.driver(), Some(sqlx::Error::PoolTimedOut)),
         "a lowered cap sheds as retryable; got {rejected:?}"
     );
     assert_eq!(db.history_read_gate().set_limit(cap), cap);
     let (_window, second) = db
-        .get_channel_window_with_session(cid, channel, 10, Some(cursor), None)
+        .get_channel_window_with_session(Scope::Channel(cid, channel), 10, Some(cursor), None)
         .await
         .expect("a raised cap admits the next read");
     drop((held, second));
@@ -1766,14 +1622,14 @@ async fn routed_request_holds_one_snapshot_across_page_and_aux() {
 
     // Head page on the writer yields the cursor for a replica-routed page.
     let head = db
-        .get_channel_window(cid, channel, 1, None, None)
+        .get_channel_window(Scope::Channel(cid, channel), 1, None, None)
         .await
         .expect("head window");
     let cursor = head.next_cursor.expect("has_more implies next_cursor");
 
     // Route the cursor page to the replica and HOLD the session.
     let (window, mut session) = db
-        .get_channel_window_with_session(cid, channel, 10, Some(cursor), None)
+        .get_channel_window_with_session(Scope::Channel(cid, channel), 10, Some(cursor), None)
         .await
         .expect("routed cursor window");
     assert!(
@@ -1863,7 +1719,7 @@ async fn head_fetch_routes_by_configured_budget() {
 
     // Budget unset (rollout default): head → writer, fence open or not.
     let head = db
-        .get_channel_window(cid, channel, 2, None, None)
+        .get_channel_window(Scope::Channel(cid, channel), 2, None, None)
         .await
         .expect("head, gate off");
     assert_eq!(
@@ -1875,7 +1731,7 @@ async fn head_fetch_routes_by_configured_budget() {
     // Budget set, entry fresh (just recorded): head → replica.
     db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(5)));
     let head = db
-        .get_channel_window(cid, channel, 2, None, None)
+        .get_channel_window(Scope::Channel(cid, channel), 2, None, None)
         .await
         .expect("head, gate on");
     assert_eq!(
@@ -1891,7 +1747,7 @@ async fn head_fetch_routes_by_configured_budget() {
         std::time::Instant::now() - std::time::Duration::from_secs(10),
     );
     let head = db
-        .get_channel_window(cid, channel, 2, None, None)
+        .get_channel_window(Scope::Channel(cid, channel), 2, None, None)
         .await
         .expect("head, entry too old");
     assert_eq!(
@@ -1948,7 +1804,7 @@ async fn query_events_routed_defaults_dark_and_routes_covered_when_enabled() {
     // Deploy default: budget unset ⇒ writer, even though the shape is
     // covered-eligible and the fence is open.
     let rows = db
-        .query_events_routed("test_routed", &q)
+        .query_events_routed(q.scope(), "test_routed", &q)
         .await
         .expect("routed query, gate off");
     assert!(
@@ -1963,7 +1819,7 @@ async fn query_events_routed_defaults_dark_and_routes_covered_when_enabled() {
     // Budget set ⇒ the covered arm serves it from the replica.
     db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(5)));
     let rows = db
-        .query_events_routed("test_routed", &q)
+        .query_events_routed(q.scope(), "test_routed", &q)
         .await
         .expect("routed query, gate on");
     assert!(
@@ -2014,7 +1870,7 @@ async fn count_events_routed_is_bounded_only() {
 
     // Budget unset ⇒ bounded arm disabled ⇒ writer.
     let n = db
-        .count_events_routed("test_count", &q)
+        .count_events_routed(q.scope(), "test_count", &q)
         .await
         .expect("count, gate off");
     assert_eq!(n, 2, "budget unset must count on the writer");
@@ -2022,7 +1878,7 @@ async fn count_events_routed_is_bounded_only() {
     // Budget set + fresh entry ⇒ bounded arm ⇒ replica.
     db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(5)));
     let n = db
-        .count_events_routed("test_count", &q)
+        .count_events_routed(q.scope(), "test_count", &q)
         .await
         .expect("count, gate on");
     assert_eq!(n, 1, "budget set must count on the replica (bounded)");
@@ -2036,7 +1892,7 @@ async fn count_events_routed_is_bounded_only() {
         std::time::Instant::now() - std::time::Duration::from_secs(10),
     );
     let n = db
-        .count_events_routed("test_count", &q)
+        .count_events_routed(q.scope(), "test_count", &q)
         .await
         .expect("count, entry too old");
     assert_eq!(
@@ -2095,22 +1951,28 @@ async fn is_relay_member_is_bounded_routed_and_fails_closed() {
 
     // Budget unset ⇒ bounded arm disabled ⇒ writer.
     assert!(
-        db.is_relay_member(cid, &writer_only)
+        db.is_relay_member(Scope::Home(cid), &writer_only)
             .await
             .expect("gate off"),
         "budget unset must answer from the writer"
     );
-    assert!(!db.is_relay_member(cid, &replica_only).await.unwrap());
+    assert!(!db
+        .is_relay_member(Scope::Home(cid), &replica_only)
+        .await
+        .unwrap());
 
     // Budget set + fresh entry ⇒ replica.
     db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(5)));
     assert!(
-        db.is_relay_member(cid, &replica_only)
+        db.is_relay_member(Scope::Home(cid), &replica_only)
             .await
             .expect("gate on"),
         "budget set must answer from the replica"
     );
-    assert!(!db.is_relay_member(cid, &writer_only).await.unwrap());
+    assert!(!db
+        .is_relay_member(Scope::Home(cid), &writer_only)
+        .await
+        .unwrap());
 
     // Entry older than the budget ⇒ fail closed to the writer. Close
     // first so no prior fresh entry can be the one proved (matches the
@@ -2121,7 +1983,7 @@ async fn is_relay_member_is_bounded_routed_and_fails_closed() {
         std::time::Instant::now() - std::time::Duration::from_secs(10),
     );
     assert!(
-        db.is_relay_member(cid, &writer_only)
+        db.is_relay_member(Scope::Home(cid), &writer_only)
             .await
             .expect("entry too old"),
         "an over-budget entry must fail closed to the writer"
@@ -2167,14 +2029,20 @@ async fn pending_default_channel_join_routed_reads_the_bounded_replica() {
     db.fence().force_open_for_tests(chrono::Utc::now());
 
     // Budget unset ⇒ writer.
-    let pending = db.pending_default_channel_join_routed(cid, &pubkey).await;
+    let pending = db
+        .pending_default_channel_join_routed(Scope::Home(cid), &pubkey)
+        .await;
     assert_eq!(token(pending.expect("gate off")), writer_token);
 
     // Budget set + fresh entry ⇒ replica; the writer-only read ignores it.
     db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(5)));
-    let pending = db.pending_default_channel_join_routed(cid, &pubkey).await;
+    let pending = db
+        .pending_default_channel_join_routed(Scope::Home(cid), &pubkey)
+        .await;
     assert_eq!(token(pending.expect("gate on")), replica_token);
-    let pending = db.pending_default_channel_join(cid, &pubkey).await;
+    let pending = db
+        .pending_default_channel_join(Scope::Home(cid), &pubkey)
+        .await;
     assert_eq!(token(pending.expect("writer read")), writer_token);
 
     // Entry older than the budget ⇒ fail closed to the writer.
@@ -2183,7 +2051,9 @@ async fn pending_default_channel_join_routed_reads_the_bounded_replica() {
         chrono::Utc::now(),
         std::time::Instant::now() - std::time::Duration::from_secs(10),
     );
-    let pending = db.pending_default_channel_join_routed(cid, &pubkey).await;
+    let pending = db
+        .pending_default_channel_join_routed(Scope::Home(cid), &pubkey)
+        .await;
     assert_eq!(token(pending.expect("entry too old")), writer_token);
 }
 
@@ -2236,7 +2106,7 @@ async fn saturated_reader_spends_one_acquire_budget_and_rejects_history_reads() 
     seed.close().await;
     let scratch_url = scratch.url().to_owned();
 
-    // `Db::new` so the writer arms the floor guard and the reader is the
+    // `Db::new` so the writer uses production session policy and the reader is the
     // real lazy `connect_read_pool` pool (warm floor of 1, 150ms
     // acquire timeout). Reader is sized 1 so holding one connection
     // saturates it.
@@ -2298,13 +2168,14 @@ async fn saturated_reader_spends_one_acquire_budget_and_rejects_history_reads() 
     let start = std::time::Instant::now();
     let rejected = {
         let _guard = metrics::set_default_local_recorder(&recorder);
-        db.count_events_routed("one_budget_probe", &query).await
+        db.count_events_routed(query.scope(), "one_budget_probe", &query)
+            .await
     }
     .expect_err("a history read must not spill onto the writer");
     let elapsed = start.elapsed();
 
     assert!(
-        matches!(rejected, DbError::Sqlx(sqlx::Error::PoolTimedOut)),
+        matches!(rejected.driver(), Some(sqlx::Error::PoolTimedOut)),
         "the rejection must be the retryable pool timeout; got {rejected:?}"
     );
     assert!(
@@ -2324,7 +2195,7 @@ async fn saturated_reader_spends_one_acquire_budget_and_rejects_history_reads() 
     let is_member = {
         let _guard = metrics::set_default_local_recorder(&recorder);
         db.is_relay_member(
-            CommunityId::from_uuid(Uuid::new_v4()),
+            Scope::Home(CommunityId::from_uuid(Uuid::new_v4())),
             &nostr::Keys::generate().public_key().to_hex(),
         )
         .await
@@ -2396,7 +2267,6 @@ async fn routed_reads_are_confined_to_the_requested_community() {
     // community also gets a kind-46010 row.
     let mentioned = nostr::Keys::generate();
     let mentioned_hex = mentioned.public_key().to_hex();
-    let mentioned_bytes = mentioned.public_key().to_bytes();
     let tagged_kind = |kind: u16, content: &str, secs: u64| {
         nostr::EventBuilder::new(nostr::Kind::Custom(kind), content)
             .tags([nostr::Tag::parse(["p", mentioned_hex.as_str()]).expect("p tag")])
@@ -2414,18 +2284,16 @@ async fn routed_reads_are_confined_to_the_requested_community() {
         insert_top_level(pool, comm_a, chan_a, &a_shared).await;
         insert_mentions(
             pool,
-            CommunityId::from_uuid(comm_a),
+            crate::Scope::Channel(CommunityId::from_uuid(comm_a), chan_a),
             &a_shared,
-            Some(chan_a),
         )
         .await
         .expect("mentions a-shared");
         insert_top_level(pool, comm_b, chan_b, &b_shared).await;
         insert_mentions(
             pool,
-            CommunityId::from_uuid(comm_b),
+            crate::Scope::Channel(CommunityId::from_uuid(comm_b), chan_b),
             &b_shared,
-            Some(chan_b),
         )
         .await
         .expect("mentions b-shared");
@@ -2435,18 +2303,16 @@ async fn routed_reads_are_confined_to_the_requested_community() {
     insert_top_level(&replica, comm_a, chan_a, &a_replica_only).await;
     insert_mentions(
         &replica,
-        CommunityId::from_uuid(comm_a),
+        crate::Scope::Channel(CommunityId::from_uuid(comm_a), chan_a),
         &a_replica_only,
-        Some(chan_a),
     )
     .await
     .expect("mentions a-replica-only");
     insert_top_level(&replica, comm_b, chan_b, &b_replica_only).await;
     insert_mentions(
         &replica,
-        CommunityId::from_uuid(comm_b),
+        crate::Scope::Channel(CommunityId::from_uuid(comm_b), chan_b),
         &b_replica_only,
-        Some(chan_b),
     )
     .await
     .expect("mentions b-replica-only");
@@ -2459,18 +2325,16 @@ async fn routed_reads_are_confined_to_the_requested_community() {
     insert_top_level(&replica, comm_a, chan_a, &a_approval).await;
     insert_mentions(
         &replica,
-        CommunityId::from_uuid(comm_a),
+        crate::Scope::Channel(CommunityId::from_uuid(comm_a), chan_a),
         &a_approval,
-        Some(chan_a),
     )
     .await
     .expect("mentions a-approval");
     insert_top_level(&replica, comm_b, chan_b, &b_approval).await;
     insert_mentions(
         &replica,
-        CommunityId::from_uuid(comm_b),
+        crate::Scope::Channel(CommunityId::from_uuid(comm_b), chan_b),
         &b_approval,
-        Some(chan_b),
     )
     .await
     .expect("mentions b-approval");
@@ -2504,7 +2368,7 @@ async fn routed_reads_are_confined_to_the_requested_community() {
     q.channel_id = Some(chan_a);
     q.until = chrono::DateTime::from_timestamp((base + 60) as i64, 0);
     let rows = db
-        .query_events_routed("sep_query", &q)
+        .query_events_routed(q.scope(), "sep_query", &q)
         .await
         .expect("routed query");
     assert_a_only(&rows, "a-replica-only", "query_events_routed");
@@ -2513,7 +2377,7 @@ async fn routed_reads_are_confined_to_the_requested_community() {
     //    missing community predicate could not be masked by the pin).
     let unpinned = EventQuery::for_community(cid_a);
     let rows = db
-        .query_events_routed_bounded("sep_query_bounded", &unpinned)
+        .query_events_routed_bounded(unpinned.scope(), "sep_query_bounded", &unpinned)
         .await
         .expect("routed bounded query");
     assert_a_only(&rows, "a-replica-only", "query_events_routed_bounded");
@@ -2523,7 +2387,7 @@ async fn routed_reads_are_confined_to_the_requested_community() {
     //    and 3 more exist in community B. Exactly 3 proves the read was
     //    both replica-served and community-confined.
     let count = db
-        .count_events_routed("sep_count", &unpinned)
+        .count_events_routed(unpinned.scope(), "sep_count", &unpinned)
         .await
         .expect("routed count");
     assert_eq!(
@@ -2538,7 +2402,7 @@ async fn routed_reads_are_confined_to_the_requested_community() {
         .map(|e| (e.id.to_bytes(), e.created_at.as_secs() as i64))
         .collect();
     let rows = db
-        .get_events_by_ids_at_routed("sep_by_ids", cid_a, &hits)
+        .get_events_by_ids_at_routed(Scope::Community(cid_a), "sep_by_ids", &hits)
         .await
         .expect("routed by-ids");
     assert_a_only(&rows, "a-replica-only", "get_events_by_ids_at_routed");
@@ -2547,13 +2411,25 @@ async fn routed_reads_are_confined_to_the_requested_community() {
     //      accessible — so only the community predicate can exclude B.
     let both = [chan_a, chan_b];
     let rows = db
-        .query_feed_mentions_routed("sep_feed", cid_a, &mentioned_bytes, &both, None, 50)
+        .query_feed_mentions_routed(
+            Scope::User(cid_a, mentioned.public_key()),
+            "sep_feed",
+            &both,
+            None,
+            50,
+        )
         .await
         .expect("routed mentions");
     assert_a_only(&rows, "a-replica-only", "query_feed_mentions_routed");
 
     let rows = db
-        .query_feed_needs_action_routed("sep_feed", cid_a, &mentioned_bytes, &both, None, 50)
+        .query_feed_needs_action_routed(
+            Scope::User(cid_a, mentioned.public_key()),
+            "sep_feed",
+            &both,
+            None,
+            50,
+        )
         .await
         .expect("routed needs action");
     assert_a_only(
@@ -2563,16 +2439,15 @@ async fn routed_reads_are_confined_to_the_requested_community() {
     );
 
     let rows = db
-        .query_feed_activity_routed("sep_feed", cid_a, &both, None, 50)
+        .query_feed_activity_routed(Scope::Channels(cid_a, both.to_vec()), "sep_feed", None, 50)
         .await
         .expect("routed activity");
     assert_a_only(&rows, "a-replica-only", "query_feed_activity_routed");
 }
 
 /// D4: a LAZY reader pool (connect_lazy, never yet
-/// used) must still let [`Db::spawn_fence_probe`] verify the writer's
-/// floor guard and spawn — reader-down or reader-idle at boot must not
-/// disable fence probing.
+/// used) must still let [`Db::spawn_fence_probe`] spawn — reader-down or
+/// reader-idle at boot must not disable fence probing.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn lazy_reader_pool_still_spawns_fence_probe() {
@@ -2580,11 +2455,7 @@ async fn lazy_reader_pool_still_spawns_fence_probe() {
     seed.close().await;
 
     let writer_url = scratch.url().to_owned();
-    // `Db::new` (not `from_pools`) so the WRITER pool arms the
-    // `buzz.created_at_floor` GUC — `spawn_fence_probe` verifies the
-    // floor guard on a writer connection, and `ScratchDb::migrated`'s
-    // plain `PgPool::connect` never arms it. The reader is still the
-    // lazy `connect_read_pool` pool this test is about.
+    // Use the production writer policy and lazy `connect_read_pool`.
     let db = Db::new(&DbConfig {
         database_url: writer_url.clone(),
         read_database_url: Some(writer_url),
@@ -2592,12 +2463,9 @@ async fn lazy_reader_pool_still_spawns_fence_probe() {
         ..DbConfig::default()
     })
     .await
-    .expect("connect armed Db with lazy reader");
+    .expect("connect Db with lazy reader");
 
-    let spawned = db
-        .spawn_fence_probe()
-        .await
-        .expect("floor-guard verification must pass on the migrated writer");
+    let spawned = db.spawn_fence_probe();
     assert!(spawned, "a configured (lazy) reader must spawn the probe");
 }
 
@@ -2623,7 +2491,7 @@ async fn fence_probe_beats_while_serving_writer_pool_is_exhausted() {
     .await
     .expect("connect armed Db with one serving writer connection");
     assert!(
-        db.spawn_fence_probe().await.expect("verification passes"),
+        db.spawn_fence_probe(),
         "a configured reader must spawn the probe"
     );
 
@@ -2701,7 +2569,7 @@ async fn thread_replies_cursor_pages_route_to_replica_with_writer_terminal_verif
 
     // Page 1 (no cursor) → writer.
     let page1 = db
-        .get_thread_replies(cid, root.id.as_bytes(), Some(10), 2, None)
+        .get_thread_replies(Scope::Community(cid), root.id.as_bytes(), Some(10), 2, None)
         .await
         .expect("page 1");
     let contents: Vec<&str> = page1
@@ -2716,7 +2584,13 @@ async fn thread_replies_cursor_pages_route_to_replica_with_writer_terminal_verif
     // returns [r3, r4]. A lag-truncated EOF must never surface.
     let cur2 = thread_cursor(page1.last().expect("page 1 non-empty"));
     let page2 = db
-        .get_thread_replies(cid, root.id.as_bytes(), Some(10), 2, Some(&cur2))
+        .get_thread_replies(
+            Scope::Community(cid),
+            root.id.as_bytes(),
+            Some(10),
+            2,
+            Some(&cur2),
+        )
         .await
         .expect("page 2");
     let contents: Vec<&str> = page2
@@ -2735,7 +2609,13 @@ async fn thread_replies_cursor_pages_route_to_replica_with_writer_terminal_verif
     let ghost = signed_event_at(&author, "replica-only-ghost", base + 25);
     insert_thread_reply(&replica, community, channel, &root, &ghost).await;
     let page_replica = db
-        .get_thread_replies(cid, root.id.as_bytes(), Some(10), 1, Some(&cur2))
+        .get_thread_replies(
+            Scope::Community(cid),
+            root.id.as_bytes(),
+            Some(10),
+            1,
+            Some(&cur2),
+        )
         .await
         .expect("full replica page");
     let contents: Vec<&str> = page_replica
@@ -2752,7 +2632,13 @@ async fn thread_replies_cursor_pages_route_to_replica_with_writer_terminal_verif
     // see the ghost.
     let db_writer_only = Db::from_pool(writer.clone());
     let page_writer = db_writer_only
-        .get_thread_replies(cid, root.id.as_bytes(), Some(10), 1, Some(&cur2))
+        .get_thread_replies(
+            Scope::Community(cid),
+            root.id.as_bytes(),
+            Some(10),
+            1,
+            Some(&cur2),
+        )
         .await
         .expect("writer-only page");
     let contents: Vec<&str> = page_writer
@@ -2798,7 +2684,7 @@ async fn channel_cursor_above_fence_stays_on_writer_preventing_middle_hole() {
 
     // Head page (writer): [m4, m3]; cursor lands on m3 (base+20).
     let head = db
-        .get_channel_window(cid, channel, 2, None, None)
+        .get_channel_window(Scope::Channel(cid, channel), 2, None, None)
         .await
         .expect("head window");
     let cursor = head.next_cursor.expect("has_more implies next_cursor");
@@ -2811,7 +2697,7 @@ async fn channel_cursor_above_fence_stays_on_writer_preventing_middle_hole() {
             .collect()
     };
     let page_closed = db
-        .get_channel_window(cid, channel, 10, Some(cursor.clone()), None)
+        .get_channel_window(Scope::Channel(cid, channel), 10, Some(cursor.clone()), None)
         .await
         .expect("cursor page, fence closed");
     assert_eq!(
@@ -2825,7 +2711,7 @@ async fn channel_cursor_above_fence_stays_on_writer_preventing_middle_hole() {
     db.fence()
         .force_open_for_tests(chrono::DateTime::from_timestamp(base as i64 + 5, 0).expect("ts"));
     let page_below = db
-        .get_channel_window(cid, channel, 10, Some(cursor.clone()), None)
+        .get_channel_window(Scope::Channel(cid, channel), 10, Some(cursor.clone()), None)
         .await
         .expect("cursor page, fence below cursor");
     assert_eq!(
@@ -2839,7 +2725,7 @@ async fn channel_cursor_above_fence_stays_on_writer_preventing_middle_hole() {
     // permanent-skip hole this fence exists to prevent.
     db.fence().force_open_for_tests(chrono::Utc::now());
     let page_hazard = db
-        .get_channel_window(cid, channel, 10, Some(cursor), None)
+        .get_channel_window(Scope::Channel(cid, channel), 10, Some(cursor), None)
         .await
         .expect("cursor page, fence wrongly open");
     assert_eq!(
@@ -2894,12 +2780,18 @@ async fn thread_full_replica_page_above_fence_is_reverified_on_writer() {
     // [r4] — but its tail is above the fence, so the writer re-runs it
     // and returns [r3]. No skip.
     let page1 = db
-        .get_thread_replies(cid, root.id.as_bytes(), Some(10), 2, None)
+        .get_thread_replies(Scope::Community(cid), root.id.as_bytes(), Some(10), 2, None)
         .await
         .expect("head page");
     let cur = thread_cursor(page1.last().expect("head page non-empty"));
     let page = db
-        .get_thread_replies(cid, root.id.as_bytes(), Some(10), 1, Some(&cur))
+        .get_thread_replies(
+            Scope::Community(cid),
+            root.id.as_bytes(),
+            Some(10),
+            1,
+            Some(&cur),
+        )
         .await
         .expect("cursor page");
     let contents: Vec<&str> = page
@@ -2916,7 +2808,13 @@ async fn thread_full_replica_page_above_fence_is_reverified_on_writer() {
     // skipping r3 permanently.
     db.fence().force_open_for_tests(chrono::Utc::now());
     let hazard = db
-        .get_thread_replies(cid, root.id.as_bytes(), Some(10), 1, Some(&cur))
+        .get_thread_replies(
+            Scope::Community(cid),
+            root.id.as_bytes(),
+            Some(10),
+            1,
+            Some(&cur),
+        )
         .await
         .expect("hazard page");
     let contents: Vec<&str> = hazard
@@ -2928,95 +2826,6 @@ async fn thread_full_replica_page_above_fence_is_reverified_on_writer() {
         vec!["r4"],
         "fixture models the inversion: an over-open fence would skip r3"
     );
-}
-
-/// Commit-time floor guard (migration 0021), exact held-transaction
-/// adversary: a channel-bearing row whose `created_at` is older than the
-/// floor at COMMIT time must abort the transaction — the guard runs
-/// inside commit processing with `clock_timestamp()`, so holding the
-/// transaction open cannot outrun it. channel_id-NULL rows are
-/// structurally exempt, and sessions without the GUC are unaffected.
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn created_at_floor_guard_aborts_old_channel_rows_at_commit() {
-    let (pool, _scratch) = ScratchDb::migrated(&admin_url().await, "floor_guard").await;
-
-    let author = nostr::Keys::generate();
-    let community = Uuid::new_v4();
-    let channel = Uuid::new_v4();
-    seed_community_channel(&pool, community, channel, &author).await;
-
-    let insert_raw = |ev: nostr::Event, channel_id: Option<Uuid>| {
-        let pool = pool.clone();
-        async move {
-            let mut tx = pool.begin().await.expect("begin");
-            // Arm the guard for this transaction only (the relay's
-            // writer pool arms it per connection; tests are explicit).
-            sqlx::query("SELECT set_config('buzz.created_at_floor', $1, true)")
-                .bind(crate::replica_fence::CREATED_AT_FLOOR_SECS.to_string())
-                .execute(&mut *tx)
-                .await
-                .expect("arm guard");
-            sqlx::query(
-                "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, \
-                     content, sig, received_at, channel_id) \
-                     VALUES ($1, $2, $3, to_timestamp($4), 9, '[]', $5, $6, NOW(), $7)",
-            )
-            .bind(community)
-            .bind(ev.id.as_bytes().as_slice())
-            .bind(ev.pubkey.to_bytes().as_slice())
-            .bind(ev.created_at.as_secs() as f64)
-            .bind(&ev.content)
-            .bind(ev.sig.serialize().as_slice())
-            .bind(channel_id)
-            .execute(&mut *tx)
-            .await
-            .expect("insert inside tx (guard is deferred to commit)");
-            // Hold the transaction "open" past the insert, then commit —
-            // the deferred guard must still see the stale created_at.
-            sqlx::query("SELECT pg_sleep(0.05)")
-                .execute(&mut *tx)
-                .await
-                .expect("hold tx");
-            tx.commit().await
-        }
-    };
-
-    let now_secs = chrono::Utc::now().timestamp() as u64;
-    let floor = crate::replica_fence::CREATED_AT_FLOOR_SECS as u64;
-
-    // Old channel-bearing row → COMMIT aborts with check_violation.
-    let old = signed_event_at(&author, "old-held-tx", now_secs - floor - 60);
-    let err = insert_raw(old, Some(channel))
-        .await
-        .expect_err("below-floor channel row must abort at COMMIT");
-    let code = match &err {
-        sqlx::Error::Database(db_err) => db_err.code().map(|c| c.to_string()),
-        other => panic!("expected database error, got {other:?}"),
-    };
-    assert_eq!(
-        code.as_deref(),
-        Some("23514"),
-        "guard raises check_violation"
-    );
-
-    // Fresh channel-bearing row → commits.
-    let fresh = signed_event_at(&author, "fresh", now_secs);
-    insert_raw(fresh, Some(channel))
-        .await
-        .expect("fresh row commits under the armed guard");
-
-    // Old row WITHOUT a channel (push lease / profile shapes) →
-    // structurally exempt, commits.
-    let old_global = signed_event_at(&author, "old-global", now_secs - floor - 60);
-    insert_raw(old_global, None)
-        .await
-        .expect("channel_id-NULL rows are exempt from the floor");
-
-    // Unarmed session (no GUC) → guard inert; backfills stay possible
-    // (and must hold the fence closed, per the migration header).
-    let old_backfill = signed_event_at(&author, "old-backfill", now_secs - floor - 60);
-    insert_top_level(&pool, community, channel, &old_backfill).await;
 }
 
 #[test]
@@ -3032,13 +2841,10 @@ fn writer_pool_safety_hook_is_single_and_composed() {
         1,
         "SQLx replaces after_connect hooks; writer safety must use exactly one"
     );
-    assert!(connect_pool.contains("buzz.created_at_floor"));
     assert!(connect_pool.contains("SHOW transaction_isolation"));
     assert!(connect_pool.contains("'lock_timeout'"));
     assert!(connect_pool.contains("'idle_in_transaction_session_timeout'"));
     assert!(connect_pool.contains("'statement_timeout'"));
-    assert!(!connect_pool.contains("arm_floor_guard"));
-    assert!(!connect_pool.contains("_arm_floor_guard"));
     assert!(!connect_pool.contains("allow(unused_variables)"));
 
     let reader_doc = source
@@ -3095,7 +2901,6 @@ async fn writer_pool_metrics_record_every_initial_connection_ready() {
         2
     );
     for step in [
-        DbConnectionStep::CreatedAtFloor,
         DbConnectionStep::SessionTimeouts,
         DbConnectionStep::Isolation,
     ] {
@@ -3530,100 +3335,6 @@ async fn session_timeouts_install_through_db_new_and_bound_lock_waits() {
     drop(holder);
 }
 
-/// The armed writer pool (`Db::new`) must enforce the floor end-to-end
-/// through the public insert APIs, and the session GUC must be verifiably
-/// set on pooled connections.
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn armed_pool_rejects_old_channel_inserts_through_public_api() {
-    let (seed_pool, scratch) = ScratchDb::migrated(&admin_url().await, "floor_pool").await;
-
-    let author = nostr::Keys::generate();
-    let community = Uuid::new_v4();
-    let channel = Uuid::new_v4();
-    seed_community_channel(&seed_pool, community, channel, &author).await;
-
-    // Connect a Db the production way: after_connect arms the guard.
-    let scratch_url = scratch.url().to_owned();
-    let db = Db::new(&DbConfig {
-        database_url: scratch_url,
-        max_connections: 2,
-        ..DbConfig::default()
-    })
-    .await
-    .expect("connect armed Db");
-    let cid = CommunityId::from_uuid(community);
-
-    // Perci nit: assert the effective session value, not the intent.
-    let effective: String = sqlx::query_scalar("SHOW buzz.created_at_floor")
-        .fetch_one(&db.pool)
-        .await
-        .expect("SHOW guard GUC");
-    assert_eq!(
-        effective,
-        crate::replica_fence::CREATED_AT_FLOOR_SECS.to_string(),
-        "writer pool must arm the floor guard on every connection"
-    );
-    let isolation: String = sqlx::query_scalar("SHOW transaction_isolation")
-        .fetch_one(&db.pool)
-        .await
-        .expect("SHOW writer isolation");
-    assert_eq!(
-        isolation, "read committed",
-        "the same writer after_connect hook must enforce the isolation premise"
-    );
-
-    let now_secs = chrono::Utc::now().timestamp() as u64;
-    let floor = crate::replica_fence::CREATED_AT_FLOOR_SECS as u64;
-
-    // insert_event (single INSERT, autocommit): old channel row rejected.
-    let old = signed_event_at(&author, "old-direct", now_secs - floor - 60);
-    let err = event::insert_event(&db.pool, cid, &old, Some(channel))
-        .await
-        .expect_err("armed pool must reject below-floor channel inserts");
-    assert!(
-        err.to_string().contains("below the replica-fence floor"),
-        "unexpected error: {err}"
-    );
-
-    // insert_event_with_thread_metadata (multi-statement tx): same.
-    let old2 = signed_event_at(&author, "old-thread-meta", now_secs - floor - 90);
-    let ts =
-        chrono::DateTime::from_timestamp(old2.created_at.as_secs() as i64, 0).expect("valid ts");
-    let err = event::insert_event_with_thread_metadata(
-        &db.pool,
-        cid,
-        &old2,
-        Some(channel),
-        Some(event::ThreadMetadataParams {
-            event_id: old2.id.as_bytes(),
-            event_created_at: ts,
-            channel_id: channel,
-            parent_event_id: None,
-            parent_event_created_at: None,
-            root_event_id: None,
-            root_event_created_at: None,
-            depth: 0,
-            broadcast: true,
-        }),
-    )
-    .await
-    .expect_err("armed pool must reject below-floor thread-metadata inserts");
-    assert!(
-        err.to_string().contains("below the replica-fence floor"),
-        "unexpected error: {err}"
-    );
-
-    // Fresh events pass through both APIs.
-    let fresh = signed_event_at(&author, "fresh-direct", now_secs);
-    event::insert_event(&db.pool, cid, &fresh, Some(channel))
-        .await
-        .expect("fresh insert passes the armed guard");
-
-    // Close before the `scratch` guard force-drops the database on return.
-    db.pool.close().await;
-}
-
 /// A writer transaction holding the shared replica-floor advisory lock, the
 /// shape a floor-compliant writer takes before the exclusive probe can run.
 async fn begin_replica_floor_locked_writer(db: &Db) -> sqlx::Transaction<'static, sqlx::Postgres> {
@@ -3631,7 +3342,7 @@ async fn begin_replica_floor_locked_writer(db: &Db) -> sqlx::Transaction<'static
         .pool
         .begin()
         .await
-        .expect("begin floor-guarded writer tx");
+        .expect("begin floor-compliant writer tx");
     sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
         .bind(crate::replica_fence::REPLICA_FLOOR_LOCK_KEY)
         .execute(&mut *tx)
@@ -3749,172 +3460,6 @@ async fn cluster_global_replica_floor_probe_waits_for_shared_writer_and_records_
     db.pool.close().await;
 }
 
-/// `spawn_fence_probe` must verify the floor guard before letting the
-/// probe run — catalog shape AND observed behavior — and refuse on
-/// sabotage. This is the production gate for a relay running with
-/// `BUZZ_AUTO_MIGRATE` off: an armed GUC with no enforcing trigger must
-/// never yield an open fence.
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn fence_probe_refuses_to_start_without_verified_floor_guard() {
-    let (seed_pool, writer_db) = ScratchDb::migrated(&admin_url().await, "fence_gate_w").await;
-    let (replica_pool, replica_db) = ScratchDb::migrated(&admin_url().await, "fence_gate_r").await;
-    seed_pool.close().await;
-    replica_pool.close().await;
-
-    let writer_url = writer_db.url().to_owned();
-    let replica_url = replica_db.url().to_owned();
-
-    // Healthy schema: verification passes, probe starts. A SEPARATE Db
-    // instance, because its background probe legitimately opens its own
-    // fence (the heartbeat probe is writer-side only) — the refusal
-    // assertions below must run against a fence whose spawns were all
-    // refused.
-    let db_healthy = Db::new(&DbConfig {
-        database_url: writer_url.clone(),
-        read_database_url: Some(replica_url.clone()),
-        max_connections: 2,
-        ..DbConfig::default()
-    })
-    .await
-    .expect("connect armed Db with replica");
-    assert!(
-        db_healthy
-            .spawn_fence_probe()
-            .await
-            .expect("verification passes"),
-        "probe must start on a verified schema"
-    );
-
-    let db = Db::new(&DbConfig {
-        database_url: writer_url,
-        read_database_url: Some(replica_url),
-        max_connections: 2,
-        ..DbConfig::default()
-    })
-    .await
-    .expect("connect armed Db with replica");
-
-    // Sabotage A: catalog-shaped no-op — same trigger, gutted function
-    // body. Catalog check alone would pass; behavior check must refuse.
-    sqlx::query(
-        "CREATE OR REPLACE FUNCTION events_created_at_floor_guard() RETURNS trigger \
-             LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
-    )
-    .execute(&db.pool)
-    .await
-    .expect("gut the guard function");
-    let err = db
-        .spawn_fence_probe()
-        .await
-        .expect_err("inert guard body must refuse the probe");
-    assert!(
-        err.to_string().contains("floor guard is inert"),
-        "unexpected error: {err}"
-    );
-
-    // Sabotage B: trigger dropped entirely (the BUZZ_AUTO_MIGRATE=off /
-    // 0021-unapplied shape). Catalog check must refuse.
-    sqlx::query("DROP TRIGGER events_created_at_floor ON events")
-        .execute(&db.pool)
-        .await
-        .expect("drop the guard trigger");
-    let err = db
-        .spawn_fence_probe()
-        .await
-        .expect_err("missing trigger must refuse the probe");
-    assert!(
-        err.to_string().contains("missing or mis-shaped"),
-        "unexpected error: {err}"
-    );
-
-    // In both refusal states the fence never opened.
-    assert!(
-        db.fence().verified_through().is_none(),
-        "fence must remain closed when verification refuses the probe"
-    );
-}
-
-/// The `UPDATE OF` arm of the floor guard (Perci's second structural
-/// hole): an old row legitimately admitted with `channel_id` NULL must
-/// not be movable into keyset windows, and a channel row's `created_at`
-/// must not be movable below the fence — through raw SQL, at COMMIT.
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn floor_guard_blocks_updates_that_move_rows_below_the_fence() {
-    let (pool, _scratch) = ScratchDb::migrated(&admin_url().await, "floor_upd").await;
-
-    let author = nostr::Keys::generate();
-    let community = Uuid::new_v4();
-    let channel = Uuid::new_v4();
-    seed_community_channel(&pool, community, channel, &author).await;
-
-    let now_secs = chrono::Utc::now().timestamp() as u64;
-    let floor = crate::replica_fence::CREATED_AT_FLOOR_SECS as u64;
-
-    // Seed via unarmed session: one old channel-NULL row, one fresh
-    // channel row.
-    let old_null = signed_event_at(&author, "old-null", now_secs - floor - 120);
-    insert_top_level(&pool, community, channel, &old_null).await;
-    sqlx::query("UPDATE events SET channel_id = NULL WHERE community_id = $1 AND id = $2")
-        .bind(community)
-        .bind(old_null.id.as_bytes().as_slice())
-        .execute(&pool)
-        .await
-        .expect("detach channel (unarmed seed)");
-    let fresh = signed_event_at(&author, "fresh-row", now_secs);
-    insert_top_level(&pool, community, channel, &fresh).await;
-
-    // Armed transaction, deferred to COMMIT (the production shape).
-    let run_armed_update = |sql: &'static str, id: Vec<u8>, age: Option<u64>| {
-        let pool = pool.clone();
-        async move {
-            let mut tx = pool.begin().await.expect("begin");
-            sqlx::query("SELECT set_config('buzz.created_at_floor', $1, true)")
-                .bind(crate::replica_fence::CREATED_AT_FLOOR_SECS.to_string())
-                .execute(&mut *tx)
-                .await
-                .expect("arm guard");
-            let q = sqlx::query(sql).bind(community).bind(id);
-            let q = match age {
-                Some(a) => q.bind(a as f64),
-                None => q,
-            };
-            q.execute(&mut *tx)
-                .await
-                .expect("update inside tx (deferred)");
-            tx.commit().await
-        }
-    };
-
-    // channel-NULL → channel-bearing on an old row: COMMIT must abort.
-    let err = run_armed_update(
-        "UPDATE events SET channel_id = community_id WHERE community_id = $1 AND id = $2",
-        old_null.id.as_bytes().to_vec(),
-        None,
-    )
-    .await
-    .expect_err("moving an old channel-NULL row into a channel must abort at COMMIT");
-    assert!(
-        matches!(&err, sqlx::Error::Database(e) if e.code().as_deref() == Some("23514")),
-        "unexpected error: {err}"
-    );
-
-    // created_at rewrite below the floor on a channel row: COMMIT must abort.
-    let err = run_armed_update(
-            "UPDATE events SET created_at = clock_timestamp() - make_interval(secs => $3::double precision) \
-             WHERE community_id = $1 AND id = $2",
-            fresh.id.as_bytes().to_vec(),
-            Some(floor + 120),
-        )
-        .await
-        .expect_err("rewriting created_at below the floor must abort at COMMIT");
-    assert!(
-        matches!(&err, sqlx::Error::Database(e) if e.code().as_deref() == Some("23514")),
-        "unexpected error: {err}"
-    );
-}
-
 // ---- Statement-deadline cancellation vs. replica fallback ----------------
 //
 // A replica read cancelled by `statement_timeout` (SQLSTATE 57014) must be
@@ -3965,11 +3510,10 @@ async fn e_tag_fixture(prefix: &str) -> EtagFixture {
             .sign_with_keys(&author)
             .expect("sign reply");
         insert_top_level(pool, community, channel, &reply).await;
-        crate::insert_mentions(
+        insert_mentions(
             pool,
-            CommunityId::from_uuid(community),
+            crate::Scope::Channel(CommunityId::from_uuid(community), channel),
             &reply,
-            Some(channel),
         )
         .await
         .expect("insert mentions");
@@ -4031,7 +3575,10 @@ async fn replica_statement_cancel_propagates_without_writer_rerun() {
     let q = fx.e_tag_query();
 
     // Healthy control: the replica serves before it is locked.
-    let rows = db.query_events_routed("t_cxl", &q).await.expect("healthy");
+    let rows = db
+        .query_events_routed(q.scope(), "t_cxl", &q)
+        .await
+        .expect("healthy");
     assert!(
         contents(&rows).contains(&"replica-reply"),
         "fixture must route to replica"
@@ -4048,15 +3595,21 @@ async fn replica_statement_cancel_propagates_without_writer_rerun() {
         Ok(()) => panic!("{what}: replica cancel was re-run on the writer"),
     };
     cancelled(
-        db.query_events_routed("t_cxl", &q).await.map(drop),
+        db.query_events_routed(q.scope(), "t_cxl", &q)
+            .await
+            .map(drop),
         "query_events_routed",
     );
     cancelled(
-        db.query_events_routed_bounded("t_cxl", &q).await.map(drop),
+        db.query_events_routed_bounded(q.scope(), "t_cxl", &q)
+            .await
+            .map(drop),
         "query_events_routed_bounded",
     );
     cancelled(
-        db.count_events_routed("t_cxl", &q).await.map(drop),
+        db.count_events_routed(q.scope(), "t_cxl", &q)
+            .await
+            .map(drop),
         "count_events_routed",
     );
     let root_id: [u8; 32] = hex::decode(&fx.root_hex)
@@ -4064,48 +3617,63 @@ async fn replica_statement_cancel_propagates_without_writer_rerun() {
         .try_into()
         .expect("32-byte id");
     cancelled(
-        db.get_events_by_ids_at_routed("t_cxl", fx.cid, &[(root_id, fx.root_seconds)])
-            .await
-            .map(drop),
+        db.get_events_by_ids_at_routed(
+            Scope::Community(fx.cid),
+            "t_cxl",
+            &[(root_id, fx.root_seconds)],
+        )
+        .await
+        .map(drop),
         "get_events_by_ids_at_routed",
     );
     // The routed reads with their own SQL (feed, thread, channel window,
     // relay membership) fall back to the writer on replica failure, but not
     // on a cancel: the writer would repeat the same expensive work.
-    let mentioned = hex::decode(&fx.mentioned_hex).expect("hex");
+    let mentioned = nostr::PublicKey::from_hex(&fx.mentioned_hex).expect("hex");
     let channels = [fx.channel];
     cancelled(
-        db.query_feed_mentions_routed("t_cxl", fx.cid, &mentioned, &channels, None, 10)
+        db.query_feed_mentions_routed(Scope::User(fx.cid, mentioned), "t_cxl", &channels, None, 10)
             .await
             .map(drop),
         "query_feed_mentions_routed",
     );
     cancelled(
-        db.query_feed_needs_action_routed("t_cxl", fx.cid, &mentioned, &channels, None, 10)
-            .await
-            .map(drop),
+        db.query_feed_needs_action_routed(
+            Scope::User(fx.cid, mentioned),
+            "t_cxl",
+            &channels,
+            None,
+            10,
+        )
+        .await
+        .map(drop),
         "query_feed_needs_action_routed",
     );
     cancelled(
-        db.query_feed_activity_routed("t_cxl", fx.cid, &channels, None, 10)
-            .await
-            .map(drop),
+        db.query_feed_activity_routed(
+            Scope::Channels(fx.cid, channels.to_vec()),
+            "t_cxl",
+            None,
+            10,
+        )
+        .await
+        .map(drop),
         "query_feed_activity_routed",
     );
     cancelled(
-        db.get_thread_replies(fx.cid, &root_id, None, 10, None)
+        db.get_thread_replies(Scope::Community(fx.cid), &root_id, None, 10, None)
             .await
             .map(drop),
         "get_thread_replies",
     );
     cancelled(
-        db.get_channel_window_with_session(fx.cid, fx.channel, 10, None, None)
+        db.get_channel_window_with_session(Scope::Channel(fx.cid, fx.channel), 10, None, None)
             .await
             .map(drop),
         "get_channel_window_with_session",
     );
     cancelled(
-        db.is_relay_member(fx.cid, &fx.mentioned_hex)
+        db.is_relay_member(Scope::Home(fx.cid), &fx.mentioned_hex)
             .await
             .map(drop),
         "is_relay_member",
@@ -4213,7 +3781,11 @@ async fn thread_window_statement_cancel_propagates_without_writer_rerun() {
 
     // Healthy control: the window is served from the replica.
     let (_, session) = db
-        .get_thread_window_with_session(fx.cid, &request, &mut ScanBudget::default())
+        .get_thread_window_with_session(
+            Scope::Channel(fx.cid, request.channel),
+            &request,
+            &mut ScanBudget::default(),
+        )
         .await
         .expect("healthy window");
     assert!(session.is_replica(), "fixture must route to replica");
@@ -4227,7 +3799,11 @@ async fn thread_window_statement_cancel_propagates_without_writer_rerun() {
 
     let mut budget = ScanBudget::default();
     let (window, ()) = tokio::join!(
-        db.get_thread_window_with_session(fx.cid, &request, &mut budget),
+        db.get_thread_window_with_session(
+            Scope::Channel(fx.cid, request.channel),
+            &request,
+            &mut budget
+        ),
         cancel_lock_waiter(&fx.admin, fx.replica_db.name()),
     );
     match window {
@@ -4265,6 +3841,7 @@ async fn thread_window_statement_cancel_propagates_without_writer_rerun() {
         kinds: &[7],
         accessible: &accessible,
         cursor: None,
+        since: None,
     };
     match session
         .thread_window_aux(&aux, &mut ScanBudget::default())
@@ -4283,13 +3860,75 @@ async fn thread_window_statement_cancel_propagates_without_writer_rerun() {
     drop(db);
 }
 
+/// An auxiliary scan on a proved replica session that is dropped while it
+/// waits on the replica names the reader on its span. The route is set
+/// before the scan awaits; set after it, a cancelled scan would export the
+/// macro's `writer` default.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn cancelled_thread_window_aux_names_the_replica_session() {
+    use crate::thread_window::{AuxQuery, ScanBudget};
+    let fx = e_tag_fixture("twaxd").await;
+    let db = fx.routed_db().await;
+    let reader_tx = db
+        .read_pool
+        .as_ref()
+        .expect("reader pool")
+        .begin()
+        .await
+        .expect("begin reader tx");
+    let mut session = ReadSession {
+        inner: ReadSessionInner::Replica {
+            tx: super::history_reads::ReaderTx::new(reader_tx, None),
+            writer: fx.writer.clone(),
+        },
+    };
+    let mut locker = fx.replica.begin().await.expect("begin locker");
+    sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *locker)
+        .await
+        .expect("lock replica events");
+    let targets = [fx.root_hex.clone()];
+    let accessible = [fx.channel];
+    let aux = AuxQuery {
+        community: fx.cid,
+        targets: &targets,
+        kinds: &[7],
+        accessible: &accessible,
+        cursor: None,
+        since: None,
+    };
+    let mut budget = ScanBudget::default();
+    let (outcome, fields) = super::span_route_tests::named_records(tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        session.thread_window_aux(&aux, &mut budget),
+    ))
+    .await;
+    assert!(
+        outcome.is_err(),
+        "the scan must still be waiting on the lock"
+    );
+    let span = "thread_window_aux";
+    assert_eq!(fields.once(span, "db.pool.role"), Some("reader"));
+    assert_eq!(fields.once(span, "db.route.decision"), Some("replica"));
+    assert_eq!(fields.once(span, "db.route.reason"), Some("session"));
+    assert_eq!(fields.once(span, "error.type"), None);
+
+    locker.rollback().await.expect("unlock");
+    drop(session);
+    drop(db);
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn replica_non_cancel_failure_still_falls_back_to_writer() {
     let fx = e_tag_fixture("nfb").await;
     let db = fx.routed_db().await;
     let q = fx.e_tag_query();
-    let rows = db.query_events_routed("t_nfb", &q).await.expect("healthy");
+    let rows = db
+        .query_events_routed(q.scope(), "t_nfb", &q)
+        .await
+        .expect("healthy");
     assert!(
         contents(&rows).contains(&"replica-reply"),
         "fixture must route to replica"
@@ -4302,8 +3941,8 @@ async fn replica_non_cancel_failure_still_falls_back_to_writer() {
         .expect("drop replica events");
 
     for rows in [
-        db.query_events_routed("t_nfb", &q).await,
-        db.query_events_routed_bounded("t_nfb", &q).await,
+        db.query_events_routed(q.scope(), "t_nfb", &q).await,
+        db.query_events_routed_bounded(q.scope(), "t_nfb", &q).await,
     ] {
         let rows = rows.expect("non-cancel failure must fall back");
         assert!(
@@ -4313,7 +3952,7 @@ async fn replica_non_cancel_failure_still_falls_back_to_writer() {
         );
     }
     assert_eq!(
-        db.count_events_routed("t_nfb", &q)
+        db.count_events_routed(q.scope(), "t_nfb", &q)
             .await
             .expect("count falls back"),
         1
@@ -4391,10 +4030,10 @@ async fn serving_write_guard_insert_indexes_mentions_in_event_transaction() {
 
     let db = setup_db().await;
     let community = db
-        .ensure_configured_community(&format!(
-            "serving-mentions-{}.example",
-            Uuid::new_v4().simple()
-        ))
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("serving-mentions-{}.example", Uuid::new_v4().simple()),
+        )
         .await
         .expect("create serving-write mention community")
         .id;
@@ -4469,7 +4108,7 @@ async fn serving_write_guard_insert_indexes_mentions_in_event_transaction() {
 
     let indexed = build("indexed");
     let result = db
-        .insert_event_with_serving_write_guard(&lease, &indexed, None)
+        .insert_event_with_serving_write_guard(Scope::Home(community), &lease, &indexed)
         .await;
 
     sqlx::query("DROP TRIGGER trg_test_require_event_tx_mentions ON event_mentions")
@@ -4515,7 +4154,7 @@ async fn serving_write_guard_insert_indexes_mentions_in_event_transaction() {
 
     let rejected = build("mention indexing fails");
     let result = db
-        .insert_event_with_serving_write_guard(&lease, &rejected, None)
+        .insert_event_with_serving_write_guard(Scope::Home(community), &lease, &rejected)
         .await;
 
     sqlx::query("DROP TRIGGER trg_test_reject_mentions ON event_mentions")
@@ -4539,3 +4178,69 @@ async fn serving_write_guard_insert_indexes_mentions_in_event_transaction() {
 
 #[path = "tests/pool_release_postgres_tests.rs"]
 mod pool_release_postgres_tests;
+
+/// `Db::session_identity` reports the session's real read-only state, so
+/// `buzz-admin partition-audit` can refuse a session that could write.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn session_identity_reports_database_and_read_only_state() {
+    let database_url = crate::test_support::database_url();
+    let config = |read_only: bool| DbConfig {
+        database_url: database_url.clone(),
+        max_connections: 1,
+        min_connections: 0,
+        default_transaction_read_only: read_only,
+        ..DbConfig::default()
+    };
+
+    let read_only = Db::new(&config(true)).await.expect("connect read-only Db");
+    let identity = read_only
+        .session_identity()
+        .await
+        .expect("read-only session identity");
+    let database = database_url
+        .rsplit('/')
+        .next()
+        .and_then(|tail| tail.split('?').next())
+        .expect("test url names its database");
+    assert_eq!(identity.database, database);
+    assert_eq!(identity.schema, "public");
+    assert!(!identity.user.is_empty());
+    assert!(identity.default_transaction_read_only);
+    assert!(identity.transaction_read_only);
+    assert!(identity.is_read_only());
+    read_only.pool.close().await;
+
+    let writer = Db::new(&config(false)).await.expect("connect writer Db");
+    let identity = writer
+        .session_identity()
+        .await
+        .expect("writer session identity");
+    assert!(!identity.default_transaction_read_only);
+    assert!(!identity.transaction_read_only);
+    assert!(!identity.is_read_only());
+    writer.pool.close().await;
+}
+
+#[test]
+fn session_identity_is_read_only_only_when_both_settings_are_on() {
+    for (default_transaction_read_only, transaction_read_only, expected) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+        (false, false, false),
+    ] {
+        let identity = SessionIdentity {
+            database: "buzz".to_owned(),
+            user: "buzz".to_owned(),
+            schema: "public".to_owned(),
+            default_transaction_read_only,
+            transaction_read_only,
+        };
+        assert_eq!(
+            identity.is_read_only(),
+            expected,
+            "default={default_transaction_read_only} current={transaction_read_only}"
+        );
+    }
+}

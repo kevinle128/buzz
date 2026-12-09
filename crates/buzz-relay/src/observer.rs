@@ -1,7 +1,7 @@
 //! Current authorization for channel-scoped observer deliveries.
 use crate::state::AppState;
 use buzz_core::{observer::ObserverRoute, CommunityId};
-use buzz_db::{event::EventQuery, DbError};
+use buzz_db::{event::EventQuery, DbError, Scope};
 use buzz_sdk::observer_policy::{verified_observer_policy, verified_profile_owner};
 use nostr::{Event, PublicKey};
 
@@ -12,7 +12,7 @@ async fn latest_profile(
 ) -> Result<Option<Event>, DbError> {
     Ok(state
         .db
-        .get_latest_global_replaceable(community, 0, key.as_bytes())
+        .get_latest_global_replaceable(Scope::Home(community), 0, key.as_bytes())
         .await?
         .map(|stored| stored.event))
 }
@@ -26,18 +26,21 @@ pub(crate) async fn channel_observer_allowed(
     let Some(channel_id) = route.channel_id else {
         return Ok(false);
     };
-    let channel = state.db.get_channel(community, channel_id).await?;
+    let channel = state
+        .db
+        .get_channel(Scope::Channel(community, channel_id))
+        .await?;
     for key in [&route.agent, &route.recipient] {
         if !state
             .db
-            .is_member(community, channel_id, key.as_bytes())
+            .is_member(Scope::Channel(community, channel_id), key.as_bytes())
             .await?
         {
             return Ok(false);
         }
         let restriction = state
             .db
-            .moderation_restriction_state(community, key.as_bytes())
+            .moderation_restriction_state(Scope::Home(community), key.as_bytes())
             .await?;
         if restriction.banned || (*key == route.agent && restriction.muted_until.is_some()) {
             return Ok(false);
@@ -57,7 +60,7 @@ pub(crate) async fn channel_observer_allowed(
     query.limit = Some(1);
     let policies: Vec<_> = state
         .db
-        .query_events(&query)
+        .query_events(query.scope(), &query)
         .await?
         .into_iter()
         .map(|stored| stored.event)

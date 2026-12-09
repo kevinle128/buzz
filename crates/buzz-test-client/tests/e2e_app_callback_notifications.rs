@@ -8,11 +8,13 @@
 //!   --test e2e_app_callback_notifications -- --ignored --test-threads=1
 //! ```
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::time::{Duration, Instant};
 
 use buzz_core::kind::KIND_APP_ADMIN_COMMAND;
 use buzz_core::tenant::CommunityId;
-use buzz_db::Db;
+use buzz_db::{Db, Scope};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
@@ -187,11 +189,11 @@ async fn community_id_for_http(pool: &sqlx::PgPool, http: &str) -> Uuid {
 async fn seed_owner(pool: &sqlx::PgPool, community_id: Uuid, keys: &Keys) {
     let db = Db::from_pool(pool.clone());
     let community = CommunityId::from_uuid(community_id);
-    db.ensure_user(community, &pubkey_bytes(keys))
+    db.ensure_user(Scope::Home(community), &pubkey_bytes(keys))
         .await
         .unwrap_or_else(|e| panic!("ensure owner user: {e}"));
     db.add_relay_member(
-        community,
+        Scope::Home(community),
         &keys.public_key().to_hex(),
         "owner",
         None,
@@ -807,6 +809,7 @@ async fn malformed_uuid_and_disabled_and_foreign_apps_are_not_found() {
     let foreign_owner = Keys::generate();
     let created = db
         .create_community_with_owner(
+            Scope::Fleet,
             &host,
             &foreign_owner.public_key().to_hex(),
             &Keys::generate(),

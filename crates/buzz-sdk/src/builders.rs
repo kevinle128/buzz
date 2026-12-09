@@ -258,6 +258,8 @@ fn nip30_emoji_tags(emoji_tags: &[Vec<String>], tags: &mut Vec<Tag>) -> Result<(
 /// - `broadcast`: if true, adds `["broadcast", "1"]` tag
 /// - `media_tags`: raw imeta tag vectors
 /// - `emoji_tags`: NIP-30 `["emoji", shortcode, url]` tag vectors
+///
+/// Pins `created_at` and the canonical `ms` offset from one clock reading.
 pub fn build_message(
     channel_id: Uuid,
     content: &str,
@@ -278,8 +280,13 @@ pub fn build_message(
     }
     imeta_tags(media_tags, &mut tags)?;
     nip30_emoji_tags(emoji_tags, &mut tags)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    tags.push(tag(&["ms", &now.subsec_millis().to_string()])?);
     Ok(EventBuilder::new(Kind::Custom(9), content)
         .tags(tags)
+        .custom_created_at(nostr::Timestamp::from(now.as_secs()))
         .allow_self_tagging())
 }
 
@@ -464,6 +471,22 @@ pub fn build_edit_with_media(
     new_content: &str,
     media_tags: &[Vec<String>],
 ) -> Result<EventBuilder, SdkError> {
+    build_edit_with_tags(channel_id, target_event_id, new_content, media_tags, &[])
+}
+
+/// Build an edit with the complete replacement attachment set and the NIP-30
+/// `["emoji", shortcode, url]` tags for custom emoji in the new content
+/// (kind 40003).
+///
+/// Clients render an edit's custom emoji from the edit's own emoji tags, so
+/// pass one for every `:shortcode:` the new content uses.
+pub fn build_edit_with_tags(
+    channel_id: Uuid,
+    target_event_id: nostr::EventId,
+    new_content: &str,
+    media_tags: &[Vec<String>],
+    emoji_tags: &[Vec<String>],
+) -> Result<EventBuilder, SdkError> {
     check_content(new_content, 64 * 1024)?;
     let mut tags = vec![
         tag(&["h", &channel_id.to_string()])?,
@@ -478,6 +501,7 @@ pub fn build_edit_with_media(
         return Err(SdkError::InvalidTag("expected imeta attachment tag".into()));
     }
     imeta_tags(media_tags, &mut tags)?;
+    nip30_emoji_tags(emoji_tags, &mut tags)?;
     Ok(EventBuilder::new(Kind::Custom(40003), new_content).tags(tags))
 }
 
@@ -854,21 +878,55 @@ pub fn build_profile(
     Ok(EventBuilder::new(Kind::Custom(0), content).tags([]))
 }
 
+/// Most people one kind:9000 event may name; the relay refuses more.
+pub const MAX_MEMBERS_PER_ADD: usize = 100;
+
 /// Build a NIP-29 add-member event (kind 9000).
 pub fn build_add_member(
     channel_id: Uuid,
     target_pubkey: &str,
     role: Option<MemberRole>,
 ) -> Result<EventBuilder, SdkError> {
-    check_hex_len(target_pubkey, 64, "target_pubkey")?;
-    let mut tags = vec![
-        tag(&["h", &channel_id.to_string()])?,
-        tag(&["p", &target_pubkey.to_ascii_lowercase()])?,
-    ];
+    build_add_members(channel_id, &[target_pubkey], role)
+}
+
+/// Build a NIP-29 add-member event (kind 9000) naming several people: one `p`
+/// tag each, plus one `role` tag that applies to all of them.
+///
+/// Rejects an empty list, more than [`MAX_MEMBERS_PER_ADD`] people, and
+/// duplicates.
+pub fn build_add_members(
+    channel_id: Uuid,
+    target_pubkeys: &[&str],
+    role: Option<MemberRole>,
+) -> Result<EventBuilder, SdkError> {
+    if target_pubkeys.is_empty() {
+        return Err(SdkError::InvalidInput("target_pubkeys is empty".into()));
+    }
+    if target_pubkeys.len() > MAX_MEMBERS_PER_ADD {
+        return Err(SdkError::InvalidInput(format!(
+            "at most {MAX_MEMBERS_PER_ADD} people per add (got {})",
+            target_pubkeys.len()
+        )));
+    }
+    let mut tags = vec![tag(&["h", &channel_id.to_string()])?];
+    let mut seen = std::collections::HashSet::new();
+    for pubkey in target_pubkeys {
+        let pubkey = check_pubkey_hex(pubkey, "target_pubkey")?;
+        if !seen.insert(pubkey.clone()) {
+            return Err(SdkError::InvalidInput(format!(
+                "duplicate target_pubkey {pubkey}"
+            )));
+        }
+        tags.push(tag(&["p", &pubkey])?);
+    }
     if let Some(r) = role {
         tags.push(tag(&["role", r.as_str()])?);
     }
-    Ok(EventBuilder::new(Kind::Custom(9000), "").tags(tags))
+    // The signer may be one of the people named; keep their `p` tag.
+    Ok(EventBuilder::new(Kind::Custom(9000), "")
+        .tags(tags)
+        .allow_self_tagging())
 }
 
 /// Build a NIP-29 remove-member event (kind 9001).
@@ -891,12 +949,17 @@ pub fn build_leave(channel_id: Uuid) -> Result<EventBuilder, SdkError> {
 }
 
 /// Build a NIP-29 edit-metadata event for
-/// name/about/visibility/ttl/join_role/unlisted/auto_join (kind 9002).
+/// name/about/visibility/ttl/join_role/unlisted/admin_adds/auto_join
+/// (kind 9002).
 ///
 /// `ttl`: outer `None` leaves it unchanged; `Some(Some(secs))` sets the
 /// ephemeral timeout; `Some(None)` clears it (emits `["ttl", ""]`).
 /// `unlisted`: `None` leaves it unchanged; `Some(b)` emits
 /// `["unlisted", "true"|"false"]`.
+/// `admin_adds`: whether only owners and admins may add people, and nobody
+/// may join on their own. `None` leaves it unchanged; `Some(b)` emits
+/// `["admin_adds", "true"|"false"]`. Check the relay's NIP-11
+/// `buzz-admin-adds` extension first: a relay without it ignores the tag.
 ///
 /// `auto_join`: whether the relay joins new community members into the
 /// channel. Relay owner/admin only; accepted only on an open, unarchived
@@ -910,6 +973,7 @@ pub fn build_update_channel(
     ttl: Option<Option<i32>>,
     join_role: Option<buzz_core::channel::ChannelJoinRole>,
     unlisted: Option<bool>,
+    admin_adds: Option<bool>,
     auto_join: Option<bool>,
 ) -> Result<EventBuilder, SdkError> {
     if name.is_none()
@@ -918,10 +982,11 @@ pub fn build_update_channel(
         && ttl.is_none()
         && join_role.is_none()
         && unlisted.is_none()
+        && admin_adds.is_none()
         && auto_join.is_none()
     {
         return Err(SdkError::InvalidTag(
-            "at least one of name, about, visibility, ttl, join_role, unlisted, or auto_join must be provided"
+            "at least one of name, about, visibility, ttl, join_role, unlisted, admin_adds, or auto_join must be provided"
                 .into(),
         ));
     }
@@ -965,6 +1030,12 @@ pub fn build_update_channel(
     if let Some(unlisted) = unlisted {
         tags.push(tag(&["unlisted", if unlisted { "true" } else { "false" }])?);
     }
+    if let Some(admin_adds) = admin_adds {
+        tags.push(tag(&[
+            "admin_adds",
+            if admin_adds { "true" } else { "false" },
+        ])?);
+    }
     if let Some(auto_join) = auto_join {
         tags.push(tag(&[
             "auto_join",
@@ -1002,6 +1073,12 @@ pub fn build_set_purpose(channel_id: Uuid, purpose: &str) -> Result<EventBuilder
 /// of channel listings for non-members; `false` emits nothing, and the
 /// channel is listed. Check the relay's NIP-11 `buzz-unlisted-channels`
 /// extension first: a relay without it ignores the tag.
+///
+/// `admin_adds`: `true` emits `["admin_adds", "true"]`, so only owners and
+/// admins may add people from the start; `false` emits nothing. Check the
+/// relay's NIP-11 `buzz-admin-adds` extension first: a relay without it
+/// ignores the tag.
+#[allow(clippy::too_many_arguments)]
 pub fn build_create_channel(
     channel_id: Uuid,
     name: &str,
@@ -1010,6 +1087,7 @@ pub fn build_create_channel(
     about: Option<&str>,
     ttl: Option<i32>,
     unlisted: bool,
+    admin_adds: bool,
 ) -> Result<EventBuilder, SdkError> {
     let name = buzz_core::channel::canonical_channel_name(name);
     if name.trim().is_empty() {
@@ -1030,6 +1108,9 @@ pub fn build_create_channel(
     }
     if unlisted {
         tags.push(tag(&["unlisted", "true"])?);
+    }
+    if admin_adds {
+        tags.push(tag(&["admin_adds", "true"])?);
     }
     Ok(EventBuilder::new(Kind::Custom(9007), "").tags(tags))
 }
@@ -1997,11 +2078,35 @@ pub fn build_workflow_approval(
 
 /// Build a DM open event (kind 41010).
 ///
-/// `pubkeys` must be 1–8 hex-encoded pubkeys to include in the DM conversation.
+/// `pubkeys` are the hex-encoded pubkeys of everyone else in the DM, at least
+/// one. The relay finds the DM of exactly these members or, when they are all
+/// people, their DM, which agents may have joined (there is one DM per group
+/// of people). Otherwise it makes a DM of exactly these members. It refuses
+/// a DM of more than nine people, the caller included; agents do not count.
+/// To find the DM of the named people whichever agents are named, and add
+/// the named agents to it, use [`build_dm_open_with_history`].
+///
+/// The relay answers kind 41010 and kind 41011 with
+/// `response:{"channel_id":"<uuid>","created":<bool>}`, where `created` is
+/// true only when a new DM was made.
 pub fn build_dm_open(pubkeys: &[&str]) -> Result<EventBuilder, SdkError> {
-    if pubkeys.is_empty() || pubkeys.len() > 8 {
+    dm_open(pubkeys, false)
+}
+
+/// Build a DM open event (kind 41010) with a `["history", "include"]` tag.
+///
+/// The relay finds the DM of the named people, whatever agents it holds, adds
+/// any named agents it lacks, so they see its history, and makes the DM if
+/// there is none. `pubkeys` is as for [`build_dm_open`]. Only people may send
+/// the tag: the relay refuses it from an agent.
+pub fn build_dm_open_with_history(pubkeys: &[&str]) -> Result<EventBuilder, SdkError> {
+    dm_open(pubkeys, true)
+}
+
+fn dm_open(pubkeys: &[&str], include_history: bool) -> Result<EventBuilder, SdkError> {
+    if pubkeys.is_empty() {
         return Err(SdkError::InvalidInput(
-            "dm open requires 1-8 pubkeys".into(),
+            "dm open requires at least 1 pubkey".into(),
         ));
     }
     let mut tags = Vec::with_capacity(pubkeys.len());
@@ -2009,13 +2114,40 @@ pub fn build_dm_open(pubkeys: &[&str]) -> Result<EventBuilder, SdkError> {
         let validated = check_pubkey_hex(pk, "pubkey")?;
         tags.push(tag(&["p", &validated])?);
     }
+    if include_history {
+        tags.push(tag(&["history", "include"])?);
+    }
     Ok(EventBuilder::new(Kind::Custom(KIND_DM_OPEN as u16), "").tags(tags))
 }
 
 /// Build a DM add-member event (kind 41011).
-pub fn build_dm_add_member(channel_id: Uuid, pubkey: &str) -> Result<EventBuilder, SdkError> {
+///
+/// With `include_history`, the member joins this DM and sees its history,
+/// unless a person is joining a DM of at most one person and their agents.
+/// Otherwise it finds or makes a DM of this DM's people and the member, as
+/// [`build_dm_open`] does; agents already here stay behind. Only people may send the history
+/// tag: the relay refuses it from an agent.
+///
+/// The relay also accepts `["history", "ask"]` on kind 41011, which this
+/// builder does not send: agents, and people added to a DM of at most one
+/// person, are added as with `include`, while people who would join a DM of
+/// two or more people are refused with the exact message
+/// `needs-choice: history` and nothing changes. The client then asks whether
+/// they should see the DM's history and sends the add again, tagged `include`
+/// or untagged. It also accepts `["history", "agents"]` on kind 41011: agents
+/// alone join this DM in place, and an add naming anyone else is refused with
+/// the exact message `invalid: only agents join this DM in place`, changing
+/// nothing.
+pub fn build_dm_add_member(
+    channel_id: Uuid,
+    pubkey: &str,
+    include_history: bool,
+) -> Result<EventBuilder, SdkError> {
     let pk = check_pubkey_hex(pubkey, "pubkey")?;
-    let tags = vec![tag(&["h", &channel_id.to_string()])?, tag(&["p", &pk])?];
+    let mut tags = vec![tag(&["h", &channel_id.to_string()])?, tag(&["p", &pk])?];
+    if include_history {
+        tags.push(tag(&["history", "include"])?);
+    }
     Ok(EventBuilder::new(Kind::Custom(KIND_DM_ADD_MEMBER as u16), "").tags(tags))
 }
 
@@ -2802,6 +2934,41 @@ mod tests {
     }
 
     #[test]
+    fn message_timestamp_includes_milliseconds_before_signing() {
+        let root = event_id();
+        let direct = ThreadRef {
+            root_event_id: root,
+            parent_event_id: root,
+        };
+        let nested = ThreadRef {
+            root_event_id: root,
+            parent_event_id: event_id(),
+        };
+        for thread_ref in [None, Some(&direct), Some(&nested)] {
+            let before = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            let builder =
+                build_message(uuid(), "timestamp", thread_ref, &[], false, &[], &[]).unwrap();
+            let after = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            let created_at = builder
+                .custom_created_at
+                .expect("timestamp pinned before signing");
+            let event = sign(builder);
+            assert_eq!(event.created_at, created_at);
+            let offsets = tag_values(&event, "ms");
+            assert_eq!(offsets.len(), 1);
+            let offset: u32 = offsets[0].parse().unwrap();
+            assert!(offset < 1000);
+            assert_eq!(offsets[0], offset.to_string());
+            let milliseconds = u128::from(created_at.as_secs()) * 1000 + u128::from(offset);
+            assert!((before.as_millis()..=after.as_millis()).contains(&milliseconds));
+        }
+    }
+
+    #[test]
     fn message_preserves_self_mention_p_tag() {
         // nostr 0.44 strips p tags matching the signer by default.
         // build_message must opt in via allow_self_tagging() so that
@@ -3381,6 +3548,31 @@ mod tests {
     }
 
     #[test]
+    fn edit_attaches_emoji_tags() {
+        let cid = uuid();
+        let eid = event_id();
+        let emoji = vec![vec![
+            "emoji".into(),
+            "wave".into(),
+            "https://cdn.example.com/wave.png".into(),
+        ]];
+        let event = sign(build_edit_with_tags(cid, eid, ":wave: hi", &[], &emoji).unwrap());
+        assert_eq!(event.kind.as_u16(), 40003);
+        assert!(has_tag(&event, "e", &eid.to_hex()));
+        assert_eq!(
+            event
+                .tags
+                .iter()
+                .find(|t| t.as_slice()[0] == "emoji")
+                .unwrap()
+                .as_slice(),
+            emoji[0]
+        );
+        let plain = sign(build_edit_with_media(cid, eid, ":wave: hi", &[]).unwrap());
+        assert!(!plain.tags.iter().any(|t| t.as_slice()[0] == "emoji"));
+    }
+
+    #[test]
     fn edit_content_too_large() {
         let cid = uuid();
         let eid = event_id();
@@ -3877,6 +4069,75 @@ mod tests {
         assert!(tag_values(&ev, "role").is_empty());
     }
 
+    fn pk(i: usize) -> String {
+        format!("{i:064x}")
+    }
+
+    #[test]
+    fn add_members_tag_shape() {
+        let cid = uuid();
+        let pks: Vec<String> = (0..3).map(pk).collect();
+        let refs: Vec<&str> = pks.iter().map(String::as_str).collect();
+        let ev = sign(build_add_members(cid, &refs, Some(MemberRole::Member)).unwrap());
+        assert_eq!(ev.kind.as_u16(), 9000);
+        assert_eq!(tag_values(&ev, "p"), pks);
+        assert_eq!(tag_values(&ev, "role"), vec!["member".to_string()]);
+        assert_eq!(tag_values(&ev, "h"), vec![cid.to_string()]);
+    }
+
+    #[test]
+    fn add_members_limits() {
+        let cid = uuid();
+        let pks: Vec<String> = (0..=MAX_MEMBERS_PER_ADD).map(pk).collect();
+        let refs: Vec<&str> = pks.iter().map(String::as_str).collect();
+        assert!(build_add_members(cid, &refs[..MAX_MEMBERS_PER_ADD], None).is_ok());
+        assert!(build_add_members(cid, &refs, None).is_err());
+        assert!(build_add_members(cid, &[], None).is_err());
+    }
+
+    #[test]
+    fn add_members_rejects_bad_input() {
+        let cid = uuid();
+        let a = pk(1);
+        assert!(build_add_members(cid, &[&a, "nothex"], None).is_err());
+        let overlong = format!("{a}00");
+        assert!(build_add_members(cid, &[&overlong], None).is_err());
+        // Duplicates are caught case-insensitively.
+        let upper = a.to_ascii_uppercase();
+        assert!(build_add_members(cid, &[&a, &upper], None).is_err());
+    }
+
+    #[test]
+    fn add_members_keeps_the_signer_as_a_target() {
+        let cid = uuid();
+        let signer = keys();
+        let me = signer.public_key().to_hex();
+        let other = pk(1);
+        let ev = build_add_members(cid, &[&me, &other], None)
+            .unwrap()
+            .sign_with_keys(&signer)
+            .unwrap();
+        assert_eq!(tag_values(&ev, "p"), vec![me, other]);
+    }
+
+    #[test]
+    fn add_member_matches_single_add_members() {
+        let cid = uuid();
+        let a = "ABCD1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234";
+        let one = build_add_member(cid, a, Some(MemberRole::Bot)).unwrap();
+        let many = build_add_members(cid, &[a], Some(MemberRole::Bot)).unwrap();
+        let (one, many) = (sign(one), sign(many));
+        assert_eq!(one.tags, many.tags);
+        assert_eq!(one.content, many.content);
+        let want = vec![
+            vec!["h".to_string(), cid.to_string()],
+            vec!["p".to_string(), a.to_ascii_lowercase()],
+            vec!["role".to_string(), "bot".to_string()],
+        ];
+        let got: Vec<Vec<String>> = one.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+        assert_eq!(got, want);
+    }
+
     #[test]
     fn remove_member_happy_path() {
         let cid = uuid();
@@ -3907,6 +4168,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap(),
         );
@@ -3927,6 +4189,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap(),
         );
@@ -3936,7 +4199,17 @@ mod tests {
     #[test]
     fn update_channel_rejects_hash_only_name() {
         assert!(matches!(
-            build_update_channel(uuid(), Some("  ###  "), None, None, None, None, None, None),
+            build_update_channel(
+                uuid(),
+                Some("  ###  "),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            ),
             Err(SdkError::InvalidTag(_))
         ));
     }
@@ -3954,6 +4227,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap(),
         );
@@ -3966,7 +4240,8 @@ mod tests {
     fn update_channel_clears_ttl() {
         let cid = uuid();
         let ev = sign(
-            build_update_channel(cid, None, None, None, Some(None), None, None, None).unwrap(),
+            build_update_channel(cid, None, None, None, Some(None), None, None, None, None)
+                .unwrap(),
         );
         assert!(has_tag(&ev, "ttl", ""));
     }
@@ -3975,7 +4250,17 @@ mod tests {
     fn update_channel_invalid_visibility_rejected() {
         let cid = uuid();
         assert!(matches!(
-            build_update_channel(cid, None, None, Some("secret"), None, None, None, None),
+            build_update_channel(
+                cid,
+                None,
+                None,
+                Some("secret"),
+                None,
+                None,
+                None,
+                None,
+                None
+            ),
             Err(SdkError::InvalidTag(_))
         ));
     }
@@ -3994,6 +4279,7 @@ mod tests {
                 Some(ChannelJoinRole::Guest),
                 None,
                 None,
+                None,
             )
             .unwrap(),
         );
@@ -4008,12 +4294,14 @@ mod tests {
                 Some(ChannelJoinRole::Member),
                 None,
                 None,
+                None,
             )
             .unwrap(),
         );
         assert!(has_tag(&off, "join_role", "member"));
-        let other =
-            sign(build_update_channel(cid, Some("n"), None, None, None, None, None, None).unwrap());
+        let other = sign(
+            build_update_channel(cid, Some("n"), None, None, None, None, None, None, None).unwrap(),
+        );
         assert!(!other
             .tags
             .iter()
@@ -4024,17 +4312,29 @@ mod tests {
     fn update_channel_unlisted_is_always_explicit() {
         let cid = uuid();
         let on = sign(
-            build_update_channel(cid, None, None, Some("open"), None, None, Some(true), None)
-                .unwrap(),
+            build_update_channel(
+                cid,
+                None,
+                None,
+                Some("open"),
+                None,
+                None,
+                Some(true),
+                None,
+                None,
+            )
+            .unwrap(),
         );
         assert!(has_tag(&on, "visibility", "open"));
         assert!(has_tag(&on, "unlisted", "true"));
         let off = sign(
-            build_update_channel(cid, None, None, None, None, None, Some(false), None).unwrap(),
+            build_update_channel(cid, None, None, None, None, None, Some(false), None, None)
+                .unwrap(),
         );
         assert!(has_tag(&off, "unlisted", "false"));
-        let other =
-            sign(build_update_channel(cid, Some("n"), None, None, None, None, None, None).unwrap());
+        let other = sign(
+            build_update_channel(cid, Some("n"), None, None, None, None, None, None, None).unwrap(),
+        );
         assert!(!other
             .tags
             .iter()
@@ -4042,18 +4342,48 @@ mod tests {
     }
 
     #[test]
+    fn update_channel_admin_adds_is_always_explicit() {
+        let cid = uuid();
+        let build = |admin_adds| {
+            sign(
+                build_update_channel(
+                    cid,
+                    Some("n"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    admin_adds,
+                    None,
+                )
+                .unwrap(),
+            )
+        };
+        assert!(has_tag(&build(Some(true)), "admin_adds", "true"));
+        assert!(has_tag(&build(Some(false)), "admin_adds", "false"));
+        assert!(!build(None)
+            .tags
+            .iter()
+            .any(|t| t.kind().to_string() == "admin_adds"));
+    }
+
+    #[test]
     fn update_channel_auto_join_is_always_explicit() {
         let cid = uuid();
         let on = sign(
-            build_update_channel(cid, None, None, None, None, None, None, Some(true)).unwrap(),
+            build_update_channel(cid, None, None, None, None, None, None, None, Some(true))
+                .unwrap(),
         );
         assert!(has_tag(&on, "auto_join", "true"));
         let off = sign(
-            build_update_channel(cid, None, None, None, None, None, None, Some(false)).unwrap(),
+            build_update_channel(cid, None, None, None, None, None, None, None, Some(false))
+                .unwrap(),
         );
         assert!(has_tag(&off, "auto_join", "false"));
-        let other =
-            sign(build_update_channel(cid, Some("n"), None, None, None, None, None, None).unwrap());
+        let other = sign(
+            build_update_channel(cid, Some("n"), None, None, None, None, None, None, None).unwrap(),
+        );
         assert!(!other
             .tags
             .iter()
@@ -4064,7 +4394,7 @@ mod tests {
     fn update_channel_no_fields_rejected() {
         let cid = uuid();
         assert!(matches!(
-            build_update_channel(cid, None, None, None, None, None, None, None),
+            build_update_channel(cid, None, None, None, None, None, None, None, None),
             Err(SdkError::InvalidTag(_))
         ));
     }
@@ -4097,6 +4427,7 @@ mod tests {
                 Some("General chat"),
                 None,
                 false,
+                false,
             )
             .unwrap(),
         );
@@ -4119,6 +4450,7 @@ mod tests {
                 None,
                 None,
                 false,
+                false,
             )
             .unwrap(),
         );
@@ -4137,6 +4469,7 @@ mod tests {
                 None,
                 None,
                 false,
+                false,
             )
             .unwrap(),
         );
@@ -4153,6 +4486,7 @@ mod tests {
                 None::<ChannelKind>,
                 None,
                 None,
+                false,
                 false,
             ),
             Err(SdkError::InvalidTag(_))
@@ -4171,6 +4505,7 @@ mod tests {
                     None,
                     None,
                     unlisted,
+                    false,
                 )
                 .unwrap(),
             )
@@ -4180,6 +4515,30 @@ mod tests {
             .tags
             .iter()
             .any(|t| t.kind().to_string() == "unlisted"));
+    }
+
+    #[test]
+    fn create_channel_admin_adds_emits_tag_only_when_set() {
+        let build = |admin_adds| {
+            sign(
+                build_create_channel(
+                    uuid(),
+                    "group",
+                    Some(Visibility::Open),
+                    Some(ChannelKind::Stream),
+                    None,
+                    None,
+                    false,
+                    admin_adds,
+                )
+                .unwrap(),
+            )
+        };
+        assert!(has_tag(&build(true), "admin_adds", "true"));
+        assert!(!build(false)
+            .tags
+            .iter()
+            .any(|t| t.kind().to_string() == "admin_adds"));
     }
 
     #[test]
@@ -4193,6 +4552,7 @@ mod tests {
                 Some(ChannelKind::Stream),
                 None,
                 Some(3600),
+                false,
                 false,
             )
             .unwrap(),
@@ -5118,6 +5478,25 @@ mod tests {
         let ev = sign(build_dm_open(&[&pk]).unwrap());
         assert_eq!(ev.kind.as_u16(), 41010);
         assert!(has_tag(&ev, "p", &pk));
+        assert!(!ev.tags.iter().any(|t| t.as_slice()[0] == "history"));
+    }
+
+    #[test]
+    fn dm_open_with_history_tags_the_open() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let ev = sign(build_dm_open_with_history(&[&a, &b]).unwrap());
+        assert_eq!(ev.kind.as_u16(), 41010);
+        assert!(has_tag(&ev, "p", &a));
+        assert!(has_tag(&ev, "p", &b));
+        assert!(has_tag(&ev, "history", "include"));
+    }
+
+    #[test]
+    fn dm_open_with_history_validates_like_dm_open() {
+        for pubkeys in [&[][..], &["bad-hex"][..]] {
+            let err = build_dm_open_with_history(pubkeys).unwrap_err();
+            assert!(matches!(err, SdkError::InvalidInput(_)));
+        }
     }
 
     #[test]
@@ -5127,11 +5506,16 @@ mod tests {
     }
 
     #[test]
-    fn dm_open_rejects_over_8_pubkeys() {
+    fn dm_open_leaves_the_people_limit_to_the_relay() {
+        // Agents do not count toward the relay's nine-person limit, and an
+        // agent caller is not one of the nine, so the SDK caps nothing.
         let pk = "a".repeat(64);
-        let pks: Vec<&str> = vec![pk.as_str(); 9];
-        let err = build_dm_open(&pks).unwrap_err();
-        assert!(matches!(err, SdkError::InvalidInput(_)));
+        let pks: Vec<&str> = vec![pk.as_str(); 12];
+        let ev = sign(build_dm_open(&pks).unwrap());
+        assert_eq!(
+            ev.tags.iter().filter(|t| t.as_slice()[0] == "p").count(),
+            12
+        );
     }
 
     #[test]
@@ -5144,15 +5528,22 @@ mod tests {
     fn dm_add_member_happy_path() {
         let cid = uuid();
         let pk = "b".repeat(64);
-        let ev = sign(build_dm_add_member(cid, &pk).unwrap());
+        let ev = sign(build_dm_add_member(cid, &pk, false).unwrap());
         assert_eq!(ev.kind.as_u16(), 41011);
         assert!(has_tag(&ev, "h", &cid.to_string()));
         assert!(has_tag(&ev, "p", &pk));
+        assert!(!ev.tags.iter().any(|t| t.as_slice()[0] == "history"));
+    }
+
+    #[test]
+    fn dm_add_member_with_history() {
+        let ev = sign(build_dm_add_member(uuid(), &"b".repeat(64), true).unwrap());
+        assert!(has_tag(&ev, "history", "include"));
     }
 
     #[test]
     fn dm_add_member_rejects_bad_pubkey() {
-        let err = build_dm_add_member(uuid(), "short").unwrap_err();
+        let err = build_dm_add_member(uuid(), "short", false).unwrap_err();
         assert!(matches!(err, SdkError::InvalidInput(_)));
     }
 

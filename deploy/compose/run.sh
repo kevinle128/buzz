@@ -109,7 +109,7 @@ Commands:
   redeploy [opts]
                 Rebuild (or pull) the relay image and recreate the relay
   pull          Pull configured images
-  upgrade       Pull and restart, then print backup reminders
+  upgrade       After changing the BUZZ_IMAGE tag in .env, pull and restart
   logs [svc]    Follow logs (default: relay)
   status        Show compose service status
   config        Render merged compose config

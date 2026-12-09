@@ -11,6 +11,7 @@ use buzz_db::workflow::{RunStatus, WorkflowRunFailure, WorkflowRunRecord};
 use buzz_db::workflow_admission::{
     BeginWorkflowAdmission, WorkflowAdmissionGuard, WorkflowRouteSnapshot,
 };
+use buzz_db::Scope;
 use buzz_workflow::executor::TriggerContext;
 use buzz_workflow::routing::{
     canonical_payload_hash, hash_idempotency_key, parse_idempotency_key, parse_repository_name,
@@ -223,7 +224,7 @@ fn spawn_admitted_run(
                 tracing::error!("webhook: failed to parse definition: {e}");
                 if let Err(db_err) = db
                     .update_workflow_run(
-                        community_id,
+                        Scope::Community(community_id),
                         run_id,
                         RunStatus::Failed,
                         0,
@@ -279,7 +280,7 @@ pub(crate) async fn handle_workflow_webhook(
 
     let workflow = state
         .db
-        .get_workflow(community_id, id)
+        .get_workflow(Scope::Community(community_id), id)
         .await
         .map_err(|_| not_found("workflow not found"))?;
 
@@ -385,7 +386,7 @@ async fn handle_static_webhook(
     let run_id = state
         .db
         .create_workflow_run(
-            community_id,
+            workflow.scope(),
             id,
             None,
             trigger_ctx_json.as_ref(),

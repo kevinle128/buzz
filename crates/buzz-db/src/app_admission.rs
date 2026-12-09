@@ -67,7 +67,7 @@ pub struct AppDeliveryCommit {
 ///
 /// Dropping the guard rolls the transaction back and inserts nothing.
 pub struct AppAdmissionGuard {
-    tx: crate::AdmittedTx,
+    tx: crate::CommunityTx,
     community_id: CommunityId,
     app_id: Uuid,
     delivery_id: Uuid,
@@ -342,7 +342,7 @@ pub async fn begin_app_admission(
 ) -> Result<BeginAppAdmission> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
