@@ -5562,9 +5562,9 @@ pub(crate) mod postgres_tests {
         })
         .await
         .expect("connect isolated migration DB");
-        // Stop just before the retirement migration so every current table
-        // exists and the universal fence objects are still present.
-        crate::migration::run_migrations_through(&db.pool, 89)
+        // Stop at the fork's last deployed migration (0090, its App tables) so
+        // the universal fence objects are still present.
+        crate::migration::run_migrations_through(&db.pool, 90)
             .await
             .expect("migrate with fence objects present");
         crate::migration::add_catalog_schema_after_fence_retirement(&db.pool)
@@ -5581,6 +5581,8 @@ pub(crate) mod postgres_tests {
                 // Drop the fence objects by hand, as the retirement migration
                 // will; this change itself ships no schema changes.
                 sqlx::raw_sql(r#"
+DROP TRIGGER IF EXISTS community_write_fence_apps ON apps;
+DROP TRIGGER IF EXISTS community_write_fence_app_callback_deliveries ON app_callback_deliveries;
 DROP TRIGGER IF EXISTS community_write_fence_api_tokens ON api_tokens;
 DROP TRIGGER IF EXISTS community_write_fence_archived_identities ON archived_identities;
 DROP TRIGGER IF EXISTS community_write_fence_artifact_heads ON artifact_heads;
@@ -5716,7 +5718,7 @@ DROP FUNCTION community_deletion_lock_key(UUID);
         .expect("isolated migration database");
         // Pin the pre-contract schema so this expand regression also covers
         // the old catalog after the contract migration has been added.
-        crate::migration::run_migrations_through(&db.pool, 86)
+        crate::migration::run_migrations_through(&db.pool, 90)
             .await
             .expect("phase-one schema");
         crate::migration::add_catalog_schema_after_fence_retirement(&db.pool)

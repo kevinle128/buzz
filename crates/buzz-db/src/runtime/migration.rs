@@ -1656,15 +1656,30 @@ mod postgres_tests {
         // docs/database.md Rules 1 and 2: migrations through 0104 (see
         // `crates/buzz-migration-lint`) dropped every trigger, function and
         // foreign key, and schema/ declares none.
+        // The fork keeps the guards and foreign keys of its own App tables and
+        // of the workflow run admission identity, in both bootstrap paths.
+        let fork_schema_objects: Vec<String> = [
+            "foreign key app_callback_deliveries.app_callback_deliveries_community_id_app_id_fkey",
+            "foreign key app_callback_deliveries.app_callback_deliveries_community_id_fkey",
+            "foreign key apps.apps_community_id_fkey",
+            "function prevent_app_callback_delivery_mutation()",
+            "function prevent_app_created_by_update()",
+            "function prevent_workflow_run_admission_identity_update()",
+            "trigger app_callback_deliveries.app_callback_delivery_identity_guard",
+            "trigger apps.apps_created_by_guard",
+            "trigger workflow_runs.workflow_run_admission_identity_guard",
+        ]
+        .map(String::from)
+        .into();
         assert_eq!(
             schema_objects(&desired).await,
-            Vec::<String>::new(),
-            "the desired state has a trigger, function, rule or foreign key"
+            fork_schema_objects,
+            "the desired state has a trigger, function, rule or foreign key beyond the fork's"
         );
         assert_eq!(
             schema_objects(&migrated).await,
-            Vec::<String>::new(),
-            "the migrations leave a trigger, function, rule or foreign key"
+            fork_schema_objects,
+            "the migrations leave a trigger, function, rule or foreign key beyond the fork's"
         );
         async fn media_edit_index(pool: &PgPool) -> (String, String, String) {
             sqlx::query_as("SELECT pg_get_indexdef(indexrelid),indoption::text,pg_get_expr(indexprs,indrelid) FROM pg_index WHERE indexrelid='public.idx_events_media_edit_target'::regclass AND indisvalid AND indisready AND indislive")
@@ -2288,6 +2303,15 @@ mod postgres_tests {
         run_migrations_through(&pool, 98)
             .await
             .expect("apply migrations 1-98");
+        // The fork runs the fence retirement after migration 117, so the
+        // fence trigger still calls a function that 0094 dropped. Drop that one
+        // trigger here; the retirement migration drops it with IF EXISTS.
+        sqlx::query(
+            "DROP TRIGGER IF EXISTS community_write_fence_artifact_heads ON artifact_heads",
+        )
+        .execute(&pool)
+        .await
+        .expect("drop the fence trigger on artifact_heads");
         let community_id = uuid::Uuid::new_v4();
         sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
             .bind(community_id)
@@ -2681,6 +2705,54 @@ mod postgres_tests {
         );
     }
 
+    /// A deployed fork database stops at version 90. It must migrate forward
+    /// without touching the checksums it recorded for versions 1 to 90.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn fork_database_at_version_90_migrates_forward() {
+        let pool = connect_test_pool().await;
+        reset_public_schema(&pool).await;
+        MIGRATOR
+            .run_to(90, &pool)
+            .await
+            .expect("apply the fork's deployed migrations");
+        let checksums = |pool: PgPool| async move {
+            sqlx::query_as::<_, (i64, Vec<u8>)>(
+                "SELECT version, checksum FROM _sqlx_migrations \
+                 WHERE version <= 90 ORDER BY version",
+            )
+            .fetch_all(&pool)
+            .await
+            .expect("read recorded checksums")
+        };
+        let deployed = checksums(pool.clone()).await;
+        assert_eq!(deployed.len(), 90);
+        // SHA-384 of the fork's deployed 0089 and 0090, as recorded in its databases.
+        for (version, sha384) in [
+            (
+                89,
+                "00464ee64d94b2464b63128ddb3d0ce053632ba9b39b45a9789f3a559acd1af660bd3f6da16f9fec098376f6939563d5",
+            ),
+            (
+                90,
+                "3c52753f70a1f6725ab28c59c4660cf78af1e1693d122c23489d7bebd091095c3ee83fbd5897bc2519c8db535a017fd2",
+            ),
+        ] {
+            let recorded = deployed
+                .iter()
+                .find(|(recorded, _)| *recorded == version)
+                .expect("deployed migration is recorded");
+            assert_eq!(hex::encode(&recorded.1), sha384, "checksum of {version}");
+        }
+
+        run_migrations(&pool).await.expect("migrate forward");
+
+        assert_eq!(checksums(pool.clone()).await, deployed);
+        let mut expected: Vec<i64> = MIGRATOR.iter().map(|m| m.version).collect();
+        expected.sort_unstable();
+        assert_eq!(applied_versions(&pool).await, expected);
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn deletion_catalog_accepts_the_schema_before_and_after_fence_retirement() {
@@ -2696,23 +2768,16 @@ mod postgres_tests {
             .await
             .expect("apply pre-retirement migrations");
         let store = crate::deletion::DeletionStore::new(pool.clone());
-        assert!(store
+        // The fork retires the fences after every upstream migration, so the
+        // pre-retirement catalog already has every tenant table.
+        store
             .validate_serving_catalog()
             .await
-            .unwrap_err()
-            .to_string()
-            .contains("migration 0111"));
-        // Deletion needs every tenant table this binary purges, and tables
-        // added after the retirement are not there yet.
-        let drift = store
+            .expect("serving catalog is complete before the fence retirement");
+        store
             .validate_catalog()
             .await
-            .expect_err("deletion refuses a catalog missing later tenant tables")
-            .to_string();
-        assert!(
-            drift.contains("(missing=scheduled_sends,search_backfill,search_outbox, unknown=)"),
-            "deletion must accept the pre-retirement fences: {drift}"
-        );
+            .expect("deletion accepts the pre-retirement fences");
         run_migrations(&pool).await.expect("apply all migrations");
         store
             .validate_catalog()

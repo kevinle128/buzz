@@ -76,6 +76,22 @@ impl ScratchDb {
         crate::migration::run_migrations_through(&pool, target)
             .await
             .expect("migrate scratch db through target");
+        if target > 90 {
+            // Upstream retires the community write fence at version 90. The
+            // fork retires it after version 117 (its own 0090 is the App
+            // tables), so a database stopped between those versions still
+            // has fence triggers that call a function 0094 dropped.
+            sqlx::raw_sql(
+                "DO $$ DECLARE t record; BEGIN \
+                 FOR t IN SELECT tgname, tgrelid::regclass AS rel FROM pg_trigger \
+                          WHERE tgname LIKE 'community_write_fence_%' AND NOT tgisinternal \
+                 LOOP EXECUTE format('DROP TRIGGER IF EXISTS %I ON %s', t.tgname, t.rel); END LOOP; \
+                 END $$",
+            )
+            .execute(&pool)
+            .await
+            .expect("drop leftover community write fence triggers");
+        }
         (pool, scratch)
     }
 
