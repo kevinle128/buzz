@@ -436,21 +436,6 @@ impl ActionSink for RelayActionSink {
                     "workflow owner cannot post in destination channel".into(),
                 ));
             }
-            crate::handlers::ingest::check_agent_dm_write(
-                tenant.community(),
-                &state,
-                channel_uuid,
-                &author_pubkey_bytes,
-                &channel,
-            )
-            .await
-            .map_err(|e| {
-                if e == crate::handlers::ingest::AGENT_DM_REFUSED {
-                    ActionSinkError::InvalidInput(e)
-                } else {
-                    ActionSinkError::Database(e)
-                }
-            })?;
 
             // 3. Build kind:9 Nostr event
             //    - Signed by relay keypair (event.pubkey = relay pubkey)
@@ -2127,106 +2112,6 @@ mod postgres_tests {
             root_created as i64,
             "the root in another channel is found by id"
         );
-    }
-
-    #[tokio::test]
-    #[ignore = "requires Postgres"]
-    async fn workflow_send_message_keeps_agents_out_of_dms() {
-        let state = test_state().await;
-        let (owner, agent, stranger) = (
-            nostr::Keys::generate(),
-            nostr::Keys::generate(),
-            nostr::Keys::generate(),
-        );
-        let host = format!("wf-agent-dm-{}.example", uuid::Uuid::new_v4().simple());
-        let community = match state
-            .db
-            .create_community_with_owner(
-                buzz_db::Scope::Fleet,
-                &host,
-                &owner.public_key().to_hex(),
-                &nostr::Keys::generate(),
-            )
-            .await
-            .map(|write| write.outcome)
-            .expect("create community")
-        {
-            CreateCommunityWithOwnerResult::Created(rec) => rec.id,
-            other => panic!("expected fresh community, got {other:?}"),
-        };
-        for keys in [&owner, &agent, &stranger] {
-            state
-                .db
-                .ensure_user(
-                    buzz_db::Scope::Home(community),
-                    &keys.public_key().to_bytes(),
-                )
-                .await
-                .expect("ensure user");
-        }
-        state
-            .db
-            .set_agent_owner_for_authorization(
-                buzz_db::Scope::Home(community),
-                &agent.public_key().to_bytes(),
-                &owner.public_key().to_bytes(),
-            )
-            .await
-            .expect("link agent owner");
-        let open_dm = |members: [&nostr::Keys; 2]| {
-            let state = state.clone();
-            let keys: Vec<[u8; 32]> = members.iter().map(|k| k.public_key().to_bytes()).collect();
-            async move {
-                let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
-                state
-                    .db
-                    .open_dm(
-                        buzz_db::Scope::Home(community),
-                        &refs,
-                        refs[0],
-                        false,
-                        &|_: &str, _: &[u8]| Ok(()),
-                    )
-                    .await
-                    .expect("open dm")
-                    .0
-                    .id
-            }
-        };
-        let stranger_dm = open_dm([&agent, &stranger]).await;
-        let owner_dm = open_dm([&agent, &owner]).await;
-        let sink = RelayActionSink::new(&state);
-        let agent_hex = agent.public_key().to_hex();
-
-        let err = sink
-            .send_message(
-                community,
-                &stranger_dm.to_string(),
-                "hi",
-                "hi",
-                true,
-                &agent_hex,
-                None,
-                None,
-            )
-            .await
-            .expect_err("an agent's workflow must not post in a DM with a stranger");
-        assert!(
-            matches!(&err, ActionSinkError::InvalidInput(m) if m == crate::handlers::ingest::AGENT_DM_REFUSED),
-            "{err:?}"
-        );
-        sink.send_message(
-            community,
-            &owner_dm.to_string(),
-            "hi",
-            "hi",
-            true,
-            &agent_hex,
-            None,
-            None,
-        )
-        .await
-        .expect("an agent's workflow may post in its owner-only DM");
     }
 
     #[tokio::test]

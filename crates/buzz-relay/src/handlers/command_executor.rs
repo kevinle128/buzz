@@ -30,10 +30,7 @@ use crate::state::AppState;
 use crate::webhook_secret;
 
 use super::discovery_repair::republish_missing_discovery;
-use super::ingest::{
-    agent_dm_allowed, agent_owner_cached, extract_channel_id, IngestAuth, IngestError,
-    IngestResult, AGENT_DM_REFUSED,
-};
+use super::ingest::{extract_channel_id, IngestAuth, IngestError, IngestResult};
 use super::side_effects::{
     emit_group_discovery_events, emit_membership_notification, emit_system_message,
     publish_dm_visibility_snapshot,
@@ -363,25 +360,6 @@ fn compute_definition_hash(json_str: &str) -> Vec<u8> {
     Sha256::digest(json_str.as_bytes()).to_vec()
 }
 
-/// An agent may only open or widen a DM into one whose participants are
-/// exactly itself and its owner. Humans pass untouched.
-async fn check_agent_dm_participants(
-    tenant: &TenantContext,
-    state: &AppState,
-    self_bytes: &[u8],
-    participants: &[Vec<u8>],
-) -> Result<(), IngestError> {
-    let owner = agent_owner_cached(state, tenant.community(), self_bytes)
-        .await
-        .map_err(|e| IngestError::Internal(format!("error: agent owner lookup: {e}")))?;
-    match owner {
-        Some(owner) if !agent_dm_allowed(self_bytes, &owner, participants) => {
-            Err(IngestError::Rejected(AGENT_DM_REFUSED.into()))
-        }
-        _ => Ok(()),
-    }
-}
-
 /// Map a DM write's refusal to the client's error.
 fn dm_write_error(e: DbError) -> IngestError {
     match e {
@@ -626,7 +604,6 @@ async fn handle_dm_open(
     if include_history && agents.contains_key(&self_bytes) {
         return Err(IngestError::Rejected(ONLY_PEOPLE_SHARE_HISTORY.into()));
     }
-    check_agent_dm_participants(tenant, state, &self_bytes, &all_bytes).await?;
 
     // Persist the command event (idempotency) — returns open transaction
     let tx = match persist_command_event(&state.db, tenant, event, None).await? {
@@ -844,7 +821,6 @@ async fn handle_dm_add_member(
             all_bytes.push(pk.clone());
         }
     }
-    check_agent_dm_participants(tenant, state, &self_bytes, &all_bytes).await?;
 
     // Persist the command event — returns open transaction
     let tx = match persist_command_event(&state.db, tenant, event, None).await? {
