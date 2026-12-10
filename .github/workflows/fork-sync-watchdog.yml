@@ -1,0 +1,103 @@
+name: Fork Sync Watchdog
+
+# Sends a Buzz notice when the fork lacks an upstream commit older than a limit
+# (3 days by default), whatever the cause: an open conflict issue, a failed
+# resolver, a stopped Archon schedule or a skipped GitHub schedule. It runs on
+# GitHub, so it still works when the Archon host is down. It only reads: it never
+# merges, pushes or changes an issue.
+
+on:
+  schedule:
+    # 01:43 UTC is 08:43 in Asia/Saigon.
+    - cron: "43 1 * * *"
+  workflow_dispatch:
+    inputs:
+      max_age_days:
+        description: "Notify when the oldest upstream commit that the fork lacks is older than this many days."
+        required: false
+        default: "3"
+        type: string
+
+permissions:
+  contents: read
+  issues: read
+
+env:
+  UPSTREAM_OWNER: block
+  UPSTREAM_BRANCH: main
+  PROJECT_LABEL: Buzz
+
+jobs:
+  check:
+    if: ${{ github.repository == 'kevinle128/buzz' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      stale: ${{ steps.age.outputs.stale }}
+      text: ${{ steps.age.outputs.text }}
+    steps:
+      - name: Find the oldest upstream commit that the fork lacks
+        id: age
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAX_AGE_DAYS: ${{ inputs.max_age_days || '3' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$MAX_AGE_DAYS" =~ ^[0-9]+$ ]]; then
+            echo "::error::max_age_days must be a whole number, got '$MAX_AGE_DAYS'"
+            exit 1
+          fi
+          # Oldest first: with per_page=1 the first commit is the oldest one the fork lacks.
+          oldest=$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${UPSTREAM_OWNER}:${UPSTREAM_BRANCH}?per_page=1" \
+            --jq '.commits[0].commit.committer.date // empty')
+          if [[ -z "$oldest" ]]; then
+            echo "The fork has every upstream commit."
+            echo "stale=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          age_seconds=$(( $(date -u +%s) - $(date -u -d "$oldest" +%s) ))
+          age_days=$(( age_seconds / 86400 ))
+          echo "Oldest missing upstream commit: $oldest ($age_days days old, limit $MAX_AGE_DAYS)."
+          if (( age_seconds <= MAX_AGE_DAYS * 86400 )); then
+            echo "stale=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --label upstream-sync-conflict --state open \
+            --limit 1 --json url --jq '.[0].url // empty')
+          text="⚠️ Đồng bộ upstream của ${PROJECT_LABEL} fork bị kẹt: commit upstream cũ nhất chưa có trong fork là ${oldest%%T*} (${age_days} ngày trước)."
+          if [[ -n "$issue" ]]; then
+            text+=$'\n'"Issue xung đột: ${issue}"
+          else
+            text+=$'\n'"Không có issue xung đột nào đang mở: kiểm tra lịch đồng bộ của Archon."
+          fi
+          text+=$'\n'"Log: ${RUN_URL}"
+          delimiter="TEXT_$(openssl rand -hex 8)"
+          {
+            echo "stale=true"
+            echo "text<<${delimiter}"
+            echo "$text"
+            echo "${delimiter}"
+          } >> "$GITHUB_OUTPUT"
+
+  notify:
+    needs: check
+    if: ${{ needs.check.outputs.stale == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          sparse-checkout: .github/actions
+
+      - name: Notify Buzz
+        uses: ./.github/actions/buzz-notify
+        with:
+          event_type: sync.blocked
+          content: ${{ needs.check.outputs.text }}
+          repository_name: ${{ vars.BUZZ_REPOSITORY_NAME }}
+          idempotency_key: ${{ github.run_id }}-${{ github.run_attempt }}-sync-stale
+          callback_url: ${{ secrets.BUZZ_APP_CALLBACK_URL }}
+          app_secret: ${{ secrets.BUZZ_APP_SECRET }}
+          ts_oauth_client_id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          ts_oauth_secret: ${{ secrets.TS_OAUTH_SECRET }}
