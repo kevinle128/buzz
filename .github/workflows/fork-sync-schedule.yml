@@ -1,0 +1,44 @@
+name: Fork Sync Schedule
+
+# GitHub starts the nightly upstream sync of this fork. The job runs on the Mac
+# mini and asks the local Archon server to start the sync workflow. The trigger
+# script starts at most one run per day, so the retry schedule and a late or
+# duplicate GitHub run start nothing a second time. Times are UTC; the repo
+# time is 04:17 Asia/Saigon.
+
+on:
+  schedule:
+    - cron: '17 21 * * *'
+    # Retry six hours later in case GitHub dropped the first run.
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      now:
+        description: Start the sync now, even before the scheduled hour
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-sync-schedule
+  cancel-in-progress: false
+
+jobs:
+  trigger:
+    if: github.repository == 'kevinle128/buzz'
+    runs-on: [self-hosted, macOS, ARM64, buzz]
+    timeout-minutes: 5
+    steps:
+      - name: Start the sync on Archon
+        env:
+          NOW: ${{ inputs.now }}
+        run: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          args=(buzz)
+          if [ "$NOW" = "true" ]; then args+=(--now); fi
+          # The script exits 1 when Archon is unreachable or refuses, and 2 on
+          # bad usage; set -e turns both into a failed job.
+          /Users/agent/.local/bin/fork-sync-trigger.sh "${args[@]}"
