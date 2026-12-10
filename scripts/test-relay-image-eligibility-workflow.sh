@@ -126,14 +126,14 @@ rm -rf "$decision_dir"
 # The check trusts the source label of :main, so :main must move only after
 # the image's provenance is attested: the first publication leaves it out, and
 # a later step adds it.
-grep -Fxq '            if [ "$tag" = "ghcr.io/block/buzz-push-gateway:main" ]; then main=true; continue; fi' <<<"$gateway_merge_job" || {
+grep -Fxq '            if [ "$tag" = "${PUSH_GATEWAY_IMAGE}:main" ]; then main=true; continue; fi' <<<"$gateway_merge_job" || {
   echo "push gateway first publication must leave out :main" >&2
   exit 1
 }
 attest_line=$(grep -nFx "      - name: Attest gateway image provenance" <<<"$gateway_merge_job" | cut -d: -f1)
 main_line=$(grep -nFx "      - name: Publish :main" <<<"$gateway_merge_job" | cut -d: -f1)
 [[ -n "$attest_line" && -n "$main_line" && "$main_line" -gt "$attest_line" ]] &&
-  grep -Fxq '        run: docker buildx imagetools create -t ghcr.io/block/buzz-push-gateway:main "ghcr.io/block/buzz-push-gateway@${GATEWAY_DIGEST}"' <<<"$gateway_merge_job" || {
+  grep -Fxq '        run: docker buildx imagetools create -t "${PUSH_GATEWAY_IMAGE}:main" "${PUSH_GATEWAY_IMAGE}@${GATEWAY_DIGEST}"' <<<"$gateway_merge_job" || {
   echo "push gateway :main must move only after provenance is attested" >&2
   exit 1
 }
