@@ -236,6 +236,29 @@ BEGIN
     END IF;
 END $$;
 
+-- pgschema drops multi-column CHECK constraints. Restore the App callback
+-- delivery outcome shape from schema/schema.sql (and migration 0090) verbatim.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'app_callback_deliveries'::regclass
+          AND conname = 'chk_app_callback_deliveries_outcome_shape'
+    ) THEN
+        ALTER TABLE app_callback_deliveries
+            ADD CONSTRAINT chk_app_callback_deliveries_outcome_shape CHECK (
+                (status = 'delivered'
+                    AND event_id IS NOT NULL
+                    AND route_snapshot IS NOT NULL
+                    AND failure_code IS NULL)
+                OR
+                (status = 'rejected'
+                    AND failure_code IS NOT NULL
+                    AND event_id IS NULL)
+            );
+    END IF;
+END $$;
+
 -- pgschema reconciles DDL but does not apply seed DML or table storage
 -- parameters from schema/schema.sql. Restore those parts of the desired-state
 -- contract explicitly and fail the bootstrap if the live catalog disagrees.

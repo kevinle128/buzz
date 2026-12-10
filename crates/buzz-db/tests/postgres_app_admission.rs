@@ -41,7 +41,11 @@ async fn setup() -> (Db, PgPool) {
     })
     .await
     .expect("connect db");
-    db.migrate().await.expect("apply migrations");
+    // The isolated PostgreSQL lane clones a database that already holds the
+    // desired schema; migrating it again fails on existing types.
+    if std::env::var("BUZZ_TEST_SCHEMA_MODE").as_deref() != Ok("desired") {
+        db.migrate().await.expect("apply migrations");
+    }
     (db, pool)
 }
 
@@ -166,6 +170,7 @@ async fn mention_pubkeys(pool: &PgPool, community: CommunityId, event_id: &[u8])
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn vacant_admission_allocates_delivery_uuid() {
     let (db, pool) = setup().await;
     let community = make_community(&pool).await;
@@ -187,6 +192,7 @@ async fn vacant_admission_allocates_delivery_uuid() {
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn same_payload_replay_returns_existing() {
     let (db, pool) = setup().await;
     let community = make_community(&pool).await;
@@ -220,6 +226,7 @@ async fn same_payload_replay_returns_existing() {
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn different_payload_is_conflict() {
     let (db, pool) = setup().await;
     let community = make_community(&pool).await;
@@ -253,6 +260,7 @@ async fn different_payload_is_conflict() {
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn concurrent_identical_requests_create_one_row_and_one_event() {
     let (db, pool) = setup().await;
     let community = make_community(&pool).await;
@@ -303,6 +311,7 @@ async fn concurrent_identical_requests_create_one_row_and_one_event() {
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn deterministic_rejection_replay() {
     let (db, pool) = setup().await;
     let community = make_community(&pool).await;
@@ -347,6 +356,7 @@ async fn deterministic_rejection_replay() {
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn dropped_guard_creates_neither_event_nor_delivery() {
     let (db, pool) = setup().await;
     let community = make_community(&pool).await;
@@ -374,6 +384,7 @@ async fn dropped_guard_creates_neither_event_nor_delivery() {
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn cross_community_isolation() {
     let (db, pool) = setup().await;
     let community_a = make_community(&pool).await;
@@ -417,6 +428,7 @@ async fn cross_community_isolation() {
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn live_channel_lookup_heads_and_named_members() {
     let (db, pool) = setup().await;
     let community = make_community(&pool).await;
@@ -541,6 +553,7 @@ async fn live_channel_lookup_heads_and_named_members() {
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn deliver_commits_event_and_delivery_atomically() {
     let (db, pool) = setup().await;
     let community = make_community(&pool).await;
@@ -579,6 +592,7 @@ async fn deliver_commits_event_and_delivery_atomically() {
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn deliver_inserts_event_mentions() {
     let (db, pool) = setup().await;
     let community = make_community(&pool).await;
@@ -613,6 +627,7 @@ async fn deliver_inserts_event_mentions() {
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn failed_delivery_insert_rolls_back_event() {
     let (db, pool) = setup().await;
     let community = make_community(&pool).await;

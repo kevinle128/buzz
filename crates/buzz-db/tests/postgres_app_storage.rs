@@ -44,7 +44,11 @@ async fn setup() -> (Db, PgPool) {
     })
     .await
     .expect("connect db");
-    db.migrate().await.expect("apply migrations");
+    // The isolated PostgreSQL lane clones a database that already holds the
+    // desired schema; migrating it again fails on existing types.
+    if std::env::var("BUZZ_TEST_SCHEMA_MODE").as_deref() != Ok("desired") {
+        db.migrate().await.expect("apply migrations");
+    }
     (db, pool)
 }
 
@@ -162,6 +166,7 @@ async fn live_metadata_content(
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn apps_table_enforces_bounded_text_status_hash_and_created_by() {
     let (_db, pool) = setup().await;
     let community = make_community(&pool).await;
@@ -228,6 +233,7 @@ async fn apps_table_enforces_bounded_text_status_hash_and_created_by() {
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn delivery_ledger_enforces_outcome_shape_and_immutability() {
     let (db, pool) = setup().await;
     let community = make_community(&pool).await;
@@ -329,6 +335,7 @@ async fn delivery_ledger_enforces_outcome_shape_and_immutability() {
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn tenant_isolation_keeps_same_app_uuid_independent() {
     let (db, pool) = setup().await;
     let a = make_community(&pool).await;
@@ -381,6 +388,7 @@ async fn tenant_isolation_keeps_same_app_uuid_independent() {
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn create_update_clear_enable_disable_and_created_by_are_stable() {
     let (db, pool) = setup().await;
     let community = make_community(&pool).await;
@@ -554,6 +562,7 @@ async fn create_update_clear_enable_disable_and_created_by_are_stable() {
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn rotate_updates_hash_and_private_timestamp_without_metadata_replacement() {
     let (db, pool) = setup().await;
     let community = make_community(&pool).await;
@@ -639,6 +648,7 @@ async fn rotate_updates_hash_and_private_timestamp_without_metadata_replacement(
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn secret_hash_only_storage_never_persists_raw_secret() {
     let (db, pool) = setup().await;
     let community = make_community(&pool).await;
@@ -687,6 +697,7 @@ async fn secret_hash_only_storage_never_persists_raw_secret() {
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn missing_app_mutations_return_not_found() {
     let (db, _pool) = setup().await;
     let community = make_community(&_pool).await;
@@ -725,6 +736,7 @@ async fn missing_app_mutations_return_not_found() {
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn duplicate_command_claim_is_a_no_op() {
     let (db, pool) = setup().await;
     let community = make_community(&pool).await;
@@ -780,6 +792,7 @@ async fn duplicate_command_claim_is_a_no_op() {
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn metadata_changing_transaction_rolls_back_command_app_and_head() {
     let (db, pool) = setup().await;
     let community = make_community(&pool).await;
@@ -832,6 +845,7 @@ async fn metadata_changing_transaction_rolls_back_command_app_and_head() {
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn independent_app_metadata_heads_and_same_second_updates_are_monotonic() {
     let (db, pool) = setup().await;
     let community = make_community(&pool).await;
@@ -935,6 +949,7 @@ async fn independent_app_metadata_heads_and_same_second_updates_are_monotonic() 
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn same_second_nip33_tie_keeps_lexicographically_lower_event_id() {
     let (db, pool) = setup().await;
     let community = make_community(&pool).await;
