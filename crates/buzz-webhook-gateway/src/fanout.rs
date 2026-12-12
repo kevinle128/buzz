@@ -23,7 +23,9 @@ use crate::channel_subscriptions::{ChannelSubscriptions, RuleSet, SubscriptionSo
 use crate::filter::{
     compile_message_data_expr, compile_message_expr, Budget, CompileError, Delivery, EvalError,
 };
-use crate::metrics::{record_fanout, record_fanout_failure, FanoutResult};
+use crate::metrics::{
+    record_fanout, record_fanout_failure, record_queue_age, FanoutResult, QueueStage,
+};
 use crate::signer::SignerError;
 use crate::store::{
     storable, ClaimedDelivery, DeliveryMode, FanoutCommit, FanoutOutcome, MessageGroup, NewMessage,
@@ -35,12 +37,12 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
-/// The limits on each subscription expression. A message is capped at the
-/// outbox column's 16 KiB.
+/// The limits on each expression. Rendered text is capped at the 256 KiB of
+/// content the relay accepts in one event, and message data at the same size.
 pub const BUDGET: Budget = Budget {
     max_iterations: 10_000,
     timeout: std::time::Duration::from_millis(100),
-    max_output_bytes: 16 * 1024,
+    max_output_bytes: 256 * 1024,
 };
 
 /// What evaluating one delivery against its subscriptions produced.
@@ -57,11 +59,10 @@ pub fn default_message(delivery: &ClaimedDelivery) -> String {
 }
 
 /// The message an integration renders for one delivery.
-#[derive(Clone)]
 struct Rendered {
-    content: String,
+    content: Arc<str>,
     group_key: Option<String>,
-    data: Option<String>,
+    data: Option<Arc<str>>,
 }
 
 /// Evaluate one delivery against the channels' `rules`, or resolve the
@@ -99,13 +100,18 @@ fn fanned(
             Ok(false) => continue,
             Ok(true) => rendered
                 .get_or_insert_with(|| message_for(delivery, input))
-                .clone(),
+                .as_ref()
+                .map_err(Clone::clone),
             Err(error) => Err(error),
         };
         let (content, group, data) = match result {
             Ok(message) => {
                 let group = message_group(delivery, rule.channel, message.group_key.as_deref());
-                (Ok(message.content), group, message.data)
+                (
+                    Ok(Arc::clone(&message.content)),
+                    group,
+                    message.data.clone(),
+                )
             }
             Err(error @ EvalError::Unavailable(_)) => return Err(error),
             Err(error) => (Err(storable(&error.to_string())), None, None),
@@ -214,9 +220,9 @@ fn message_for(delivery: &ClaimedDelivery, input: &Delivery) -> Result<Rendered,
         })
         .transpose()?;
     Ok(Rendered {
-        content,
+        content: content.into(),
         group_key,
-        data,
+        data: data.map(Arc::from),
     })
 }
 
@@ -308,6 +314,12 @@ async fn fan_out(
         Evaluation::Retry(error) => {
             // Leave the row leased; it returns when the lease ends.
             record_fanout(FanoutResult::Retry);
+            record_queue_age(
+                QueueStage::Fanout,
+                FanoutResult::Retry.label(),
+                received_at,
+                now(),
+            );
             tracing::warn!(%error, "webhook gateway fan-out deferred");
             return Ok(());
         }
@@ -319,11 +331,15 @@ async fn fan_out(
         FanoutOutcome::Directed { .. } => FanoutResult::Fanned(1),
         FanoutOutcome::Failed(_) => FanoutResult::Failed,
     };
+    let settled_at = now();
     match store
-        .complete_fanout(integration_id, &delivery_id, attempts, outcome, now())
+        .complete_fanout(integration_id, &delivery_id, attempts, outcome, settled_at)
         .await?
     {
-        FanoutCommit::Settled => record_fanout(result),
+        FanoutCommit::Settled => {
+            record_fanout(result);
+            record_queue_age(QueueStage::Fanout, result.label(), received_at, settled_at);
+        }
         FanoutCommit::Lost => {}
     }
     Ok(())
@@ -369,8 +385,8 @@ mod tests {
     use super::*;
     use crate::channel_subscriptions::fixtures::TestSubscriptions;
     use crate::store::{
-        DeliveryState, IntegrationConfig, IntegrationExpressions, MemoryStore, MessageKey,
-        Mutation, NewDelivery, Operation, Provider,
+        seed_test_secret, DeliveryState, IntegrationConfig, IntegrationExpressions, MemoryStore,
+        MessageKey, Mutation, NewDelivery, Operation, OutboxStore, Provider,
     };
     use chrono::TimeZone;
     use uuid::Uuid;
@@ -412,9 +428,11 @@ mod tests {
     }
 
     async fn deliver(store: &MemoryStore, integration_id: Uuid, id: &str, body: &[u8]) {
+        let secret_id = seed_test_secret(store, integration_id, t0()).await;
         store
             .insert_delivery(NewDelivery {
                 integration_id,
+                secret_id,
                 delivery_id: id.to_owned(),
                 event_type: "pull_request.opened".to_owned(),
                 body: body.to_vec(),
@@ -434,6 +452,170 @@ mod tests {
             compile_failure(CompileError::Empty),
             EvalError::Failed(_)
         ));
+    }
+
+    #[test]
+    fn rendered_text_and_data_are_capped_at_the_relay_content_limit() {
+        const LIMIT: usize = 256 * 1024;
+        let input = |bytes: usize| {
+            Delivery::new(
+                "github",
+                "push",
+                &serde_json::json!({"text": "x".repeat(bytes)}),
+            )
+        };
+        assert_eq!(
+            render("payload.text", &input(LIMIT)).map(|text| text.len()),
+            Ok(LIMIT)
+        );
+        assert_eq!(
+            render("payload.text", &input(LIMIT + 1)),
+            Err(EvalError::TooLarge(LIMIT))
+        );
+        // Serialized as a JSON string, the data is two quotes longer than the text.
+        let data = |bytes: usize| {
+            compile_message_data_expr("payload.text")
+                .unwrap()
+                .render(&input(bytes), &BUDGET)
+        };
+        assert_eq!(data(LIMIT - 2).map(|json| json.len()), Ok(LIMIT));
+        assert_eq!(data(LIMIT - 1), Err(EvalError::TooLarge(LIMIT)));
+    }
+
+    #[tokio::test]
+    async fn matching_channels_share_rendered_allocations_and_keep_their_destinations() {
+        let store = MemoryStore::default();
+        let id = integration(&store, Some("payload.title"), Some("payload")).await;
+        deliver(&store, id, "d-1", br#"{"title":"Example"}"#).await;
+        let mut delivery = store
+            .claim_due(t0(), CLAIM_LEASE, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        delivery.config.expressions.group_key_expr = Some("payload.title".into());
+        let attempts = delivery.attempts;
+        let agent = nostr::Keys::generate().public_key();
+        let mut subscriptions = TestSubscriptions::default();
+        let channels = [Uuid::new_v4(), Uuid::new_v4()];
+        let mut destinations = Vec::new();
+        for channel in channels {
+            let subscription = subscriptions.add(id, agent, channel, "true").await;
+            destinations.push((subscription, channel));
+        }
+
+        let Evaluation::Settled(FanoutOutcome::Fanned { messages }) =
+            evaluate_delivery(delivery, &subscriptions).await
+        else {
+            panic!("expected a fanned delivery");
+        };
+        let [first, second] = messages.as_slice() else {
+            panic!("expected two matching subscriptions");
+        };
+        assert!(Arc::ptr_eq(
+            first.content.as_ref().unwrap(),
+            second.content.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            first.data.as_ref().unwrap(),
+            second.data.as_ref().unwrap()
+        ));
+        assert_ne!(
+            first.group.as_ref().unwrap().id,
+            second.group.as_ref().unwrap().id
+        );
+        store
+            .complete_fanout(
+                id,
+                "d-1",
+                attempts,
+                FanoutOutcome::Fanned { messages },
+                t0(),
+            )
+            .await
+            .unwrap();
+        for (subscription_id, channel_id) in destinations {
+            let key = MessageKey {
+                integration_id: id,
+                delivery_id: "d-1".into(),
+                subscription_id,
+            };
+            assert_eq!(store.message(&key).unwrap().channel_id, channel_id);
+        }
+    }
+
+    /// A subscription source whose relay session is not ready yet.
+    struct NotReady;
+
+    #[async_trait::async_trait]
+    impl SubscriptionSource for NotReady {
+        async fn snapshot(
+            &self,
+            _: &str,
+            _: Uuid,
+            _: Option<nostr::PublicKey>,
+        ) -> Result<crate::channel_subscriptions::Snapshot, SignerError> {
+            Err(SignerError::Unavailable("not ready".into()))
+        }
+    }
+
+    fn queue_age(scrape: &str, outcome: &str, series: &str) -> Option<f64> {
+        let name = format!(
+            r#"webhook_gateway_queue_age_seconds_{series}{{stage="fanout",outcome="{outcome}"}} "#
+        );
+        scrape
+            .lines()
+            .find_map(|line| line.strip_prefix(name.as_str()))
+            .and_then(|value| value.parse().ok())
+    }
+
+    #[tokio::test]
+    async fn each_retry_and_settlement_records_how_long_the_delivery_waited() {
+        fn five_seconds_later() -> DateTime<Utc> {
+            t0() + Duration::seconds(5)
+        }
+        fn after_the_lease() -> DateTime<Utc> {
+            t0() + Duration::seconds(80)
+        }
+        let store = Arc::new(MemoryStore::default());
+        let id = integration(&store, None, None).await;
+        let mut subscriptions = TestSubscriptions::default();
+        subscriptions
+            .add(
+                id,
+                nostr::Keys::generate().public_key(),
+                Uuid::new_v4(),
+                "true",
+            )
+            .await;
+        deliver(&store, id, "d-1", br#"{"action":"opened"}"#).await;
+        let (recorder, handle) = crate::metrics::test_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let deferred = Fanout {
+            store: store.clone(),
+            subscriptions: Arc::new(NotReady),
+            concurrency: 1,
+            retry_max_age: Duration::hours(24),
+            now: five_seconds_later,
+        };
+        assert_eq!(deferred.run_once().await.unwrap(), 1);
+        let settled = Fanout {
+            subscriptions: Arc::new(subscriptions),
+            now: after_the_lease,
+            ..deferred
+        };
+        assert_eq!(settled.run_once().await.unwrap(), 1);
+
+        // The webhook arrived at t0: the retry came 5 s later, the fan-out 80 s.
+        let scrape = handle.render();
+        for (outcome, seconds) in [("retry", 5.0), ("fanned", 80.0)] {
+            assert_eq!(
+                queue_age(&scrape, outcome, "sum"),
+                Some(seconds),
+                "{scrape}"
+            );
+            assert_eq!(queue_age(&scrape, outcome, "count"), Some(1.0), "{scrape}");
+        }
     }
 
     #[tokio::test]
@@ -475,16 +657,12 @@ mod tests {
         let nul = subscriptions
             .add(unstorable, agent, Uuid::new_v4(), opened)
             .await;
-        let oversized = integration(&store, None, Some(r#""x".repeat(20000)"#)).await;
-        let too_big = subscriptions
-            .add(oversized, agent, Uuid::new_v4(), opened)
-            .await;
         let unrenderable = integration(&store, None, Some("payload.missing")).await;
         let no_data = subscriptions
             .add(unrenderable, agent, Uuid::new_v4(), opened)
             .await;
         let body = br#"{"action":"opened","number":7,"title":"Fix it","nul":"\u0000"}"#;
-        for integration_id in [plain, templated, unstorable, oversized, unrenderable] {
+        for integration_id in [plain, templated, unstorable, unrenderable] {
             deliver(&store, integration_id, "d-1", body).await;
         }
         deliver(&store, plain, "d-2", b"not json").await;
@@ -496,7 +674,7 @@ mod tests {
             retry_max_age: Duration::hours(24),
             now: one_second_later,
         };
-        assert_eq!(fanout.run_once().await.unwrap(), 6);
+        assert_eq!(fanout.run_once().await.unwrap(), 5);
         assert_eq!(fanout.run_once().await.unwrap(), 0, "settled exactly once");
 
         let delivery = store.delivery(plain, "d-1").unwrap();
@@ -534,11 +712,9 @@ mod tests {
             Some("message contains a NUL character")
         );
 
-        for (integration_id, subscription_id) in [(oversized, too_big), (unrenderable, no_data)] {
-            let failed = message(integration_id, subscription_id).unwrap();
-            assert_eq!(failed.state, DeliveryState::Failed);
-            assert_eq!(failed.data, None);
-        }
+        let failed = message(unrenderable, no_data).unwrap();
+        assert_eq!(failed.state, DeliveryState::Failed);
+        assert_eq!(failed.data, None);
 
         let bad = store.delivery(plain, "d-2").unwrap();
         assert_eq!(bad.state, DeliveryState::Failed);

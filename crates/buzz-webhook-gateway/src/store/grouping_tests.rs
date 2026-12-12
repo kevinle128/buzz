@@ -18,6 +18,8 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
         (Uuid::new_v4(), GroupKeyAction::UpdateMessage),
     ];
     let channels = [Uuid::new_v4(), Uuid::new_v4()];
+    let payload =
+        serde_json::to_vec(&serde_json::json!({"incident": "x".repeat(32 * 1024)})).unwrap();
     let now = Utc::now().with_nanosecond(0).unwrap();
     let mut subscriptions = crate::channel_subscriptions::fixtures::TestSubscriptions::default();
     let agent = Keys::generate().public_key();
@@ -42,6 +44,7 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
             },
         };
         store.apply(op, now).await.unwrap();
+        let secret_id = seed_test_secret(store.as_ref(), id, now).await;
         for channel_id in channels {
             subscriptions.add(id, agent, channel_id, "true").await;
         }
@@ -49,9 +52,10 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
             store
                 .insert_delivery(NewDelivery {
                     integration_id: id,
+                    secret_id,
                     delivery_id: stage.into(),
                     event_type: stage.into(),
-                    body: br#"{"incident":"shared-key"}"#.to_vec(),
+                    body: payload.clone(),
                     received_at: now - TimeDelta::seconds(2 - index as i64),
                 })
                 .await
@@ -91,10 +95,10 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
     assert_eq!(reclaimed.len(), roots.len());
     let accepted = |id| ForwardOutcome::Accepted { event_id: id };
     for old in &roots {
-        store
+        assert!(!store
             .complete_message(old, accepted("stale".into()), later)
             .await
-            .unwrap();
+            .unwrap());
     }
     assert!(claim(later).await.unwrap().is_empty());
     let signer: Arc<dyn NostrSigner> = Arc::new(Keys::generate());
@@ -110,10 +114,10 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
             (root.key.integration_id, root.channel_id),
             event.id.to_hex(),
         );
-        store
+        assert!(store
             .complete_message(&root, accepted(event.id.to_hex()), later)
             .await
-            .unwrap();
+            .unwrap());
     }
     let replies = store
         .claim_due_messages(later, TimeDelta::seconds(2), 32)
@@ -174,6 +178,7 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
                     event_id: Some(event.id.to_hex()),
                     error: "lost acknowledgement".into(),
                     next_attempt_at: retry_at,
+                    renew_join: false,
                 },
                 next,
             )

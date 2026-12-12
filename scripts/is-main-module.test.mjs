@@ -13,7 +13,7 @@ test("matches the executed script on this platform", () => {
 
 test("does not match when another module is the entry point", () => {
   const scriptPath = path.resolve("scripts", "fork-sync-conflict-report.mjs");
-  const otherPath = path.resolve("scripts", "fork-desktop-backup-prune.mjs");
+  const otherPath = path.resolve("scripts", "fork-ci-workflow.test.mjs");
   assert.equal(isMainModule(pathToFileURL(scriptPath).href, otherPath), false);
 });
 

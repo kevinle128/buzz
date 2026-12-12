@@ -1,4 +1,5 @@
 //! Process configuration, read from `BUZZ_WEBHOOK_*` environment variables.
+use axum::http::uri::Authority;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use nostr::Keys;
 use std::{collections::HashMap, net::SocketAddr, num::NonZeroU16};
@@ -21,8 +22,10 @@ pub struct KeyConfig {
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Public listener for deliveries, owner requests, Kubernetes probes and metrics.
+    /// Public listener for deliveries and owner requests.
     pub listen_addr: SocketAddr,
+    /// Private listener for health probes and metrics.
+    pub private_addr: SocketAddr,
     pub database_url: String,
     /// Nostr key the gateway signs webhook-call events with.
     pub signing_keys: Option<Keys>,
@@ -30,14 +33,20 @@ pub struct Config {
     pub signer_url: Option<nostr::Url>,
     /// Request a fresh NIP-FI assertion for each remote-signer WebSocket session.
     pub signer_assertions: bool,
+    /// Optional private TCP address for custody-backed relay WebSockets.
+    pub relay_ws_connect_addr: Option<Authority>,
     /// Keys that seal provider secrets at rest; the first entry seals new secrets.
     pub secret_keyring: Vec<KeyConfig>,
     /// `https` in production; `http` only for local development.
     pub relay_scheme: RelayScheme,
+    /// Optional scheme for relay authentication, independent of transport.
+    pub relay_auth_scheme: Option<RelayScheme>,
     /// External management HTTPS origins mapped to trusted community relay hosts.
     pub management_origins: HashMap<String, String>,
     /// Scheme of the URL providers deliver to, reported as `delivery_url`.
     pub public_scheme: RelayScheme,
+    /// Optional hostname for every integration's public delivery URL.
+    pub public_host: Option<String>,
     pub max_body_bytes: usize,
     /// Accepted skew between a provider's signed timestamp and gateway time.
     pub timestamp_tolerance_seconds: i64,
@@ -91,6 +100,12 @@ impl Config {
             .unwrap_or("0.0.0.0:8080")
             .parse()
             .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_LISTEN_ADDR"))?;
+        let private_addr = env
+            .get("BUZZ_WEBHOOK_PRIVATE_ADDR")
+            .map(String::as_str)
+            .unwrap_or("0.0.0.0:8081")
+            .parse()
+            .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_PRIVATE_ADDR"))?;
         let signer_url = env
             .get("BUZZ_WEBHOOK_SIGNER_URL")
             .map(|value| {
@@ -127,6 +142,21 @@ impl Config {
             Some("false") => false,
             _ => return Err(ConfigError::Invalid("BUZZ_WEBHOOK_SIGNER_ASSERTIONS")),
         };
+        let relay_ws_connect_addr = env
+            .get("BUZZ_WEBHOOK_RELAY_WS_CONNECT_ADDR")
+            .map(|value| {
+                let invalid = || ConfigError::Invalid("BUZZ_WEBHOOK_RELAY_WS_CONNECT_ADDR");
+                let addr = value.parse::<Authority>().map_err(|_| invalid())?;
+                if addr.port_u16().unwrap_or(0) == 0
+                    || addr.host().is_empty()
+                    || value.contains('@')
+                    || signer_url.is_none()
+                {
+                    return Err(invalid());
+                }
+                Ok(addr)
+            })
+            .transpose()?;
         let secret_keyring = parse_keyring(
             req(env, "BUZZ_WEBHOOK_SECRET_KEYRING")?,
             "BUZZ_WEBHOOK_SECRET_KEYRING",
@@ -140,7 +170,25 @@ impl Config {
             (_, Some(_)) => return Err(ConfigError::Invalid("BUZZ_WEBHOOK_RELAY_PORT")),
             (_, None) => relay_scheme,
         };
+        let relay_auth_scheme = env
+            .get("BUZZ_WEBHOOK_RELAY_AUTH_SCHEME")
+            .map(|_| scheme(env, "BUZZ_WEBHOOK_RELAY_AUTH_SCHEME"))
+            .transpose()?;
+        if matches!(
+            (relay_scheme, relay_auth_scheme),
+            (RelayScheme::Https, Some(RelayScheme::Http))
+                | (RelayScheme::HttpOnPort(_), Some(RelayScheme::Https))
+        ) {
+            return Err(ConfigError::Invalid("BUZZ_WEBHOOK_RELAY_AUTH_SCHEME"));
+        }
+        let relay_auth_scheme =
+            relay_auth_scheme.filter(|auth| auth.as_str() != relay_scheme.as_str());
         let public_scheme = scheme(env, "BUZZ_WEBHOOK_PUBLIC_SCHEME")?;
+        let public_host = match env.get("BUZZ_WEBHOOK_PUBLIC_HOST") {
+            Some(host) if valid_community_host(host) => Some(host.clone()),
+            Some(_) => return Err(ConfigError::Invalid("BUZZ_WEBHOOK_PUBLIC_HOST")),
+            None => None,
+        };
         let management_origins: HashMap<String, String> = env
             .get("BUZZ_WEBHOOK_MANAGEMENT_ORIGINS")
             .map(|value| serde_json::from_str(value))
@@ -160,13 +208,17 @@ impl Config {
         Ok(Self {
             management_origins,
             listen_addr,
+            private_addr,
             database_url: req(env, "DATABASE_URL")?.to_owned(),
             signing_keys,
             signer_url,
             signer_assertions,
+            relay_ws_connect_addr,
             secret_keyring,
             relay_scheme,
+            relay_auth_scheme,
             public_scheme,
+            public_host,
             max_body_bytes: bounded_positive(env, "BUZZ_WEBHOOK_MAX_BODY_BYTES", 1 << 20, 16 << 20)?
                 as usize,
             timestamp_tolerance_seconds: bounded_positive(
@@ -302,8 +354,11 @@ mod tests {
     fn defaults_apply_when_optional_variables_are_absent() {
         let c = Config::from_map(&base()).unwrap();
         assert_eq!(c.listen_addr.port(), 8080);
+        assert_eq!(c.private_addr.to_string(), "0.0.0.0:8081");
         assert_eq!(c.relay_scheme, RelayScheme::Https);
+        assert!(c.relay_ws_connect_addr.is_none());
         assert_eq!(c.public_scheme, RelayScheme::Https);
+        assert_eq!(c.public_host, None);
         assert_eq!(c.max_body_bytes, 1 << 20);
         assert_eq!(c.timestamp_tolerance_seconds, 300);
         assert_eq!(c.forward_concurrency, 16);
@@ -311,6 +366,93 @@ mod tests {
         assert_eq!(c.retention_days, 14);
         assert_eq!(c.rate_limit_per_minute, 600);
         assert_eq!(c.secret_keyring.len(), 1);
+    }
+
+    #[test]
+    fn relay_auth_scheme_defaults_and_validates() {
+        let mut env = base();
+        env.insert("BUZZ_WEBHOOK_RELAY_SCHEME".into(), "http".into());
+        assert_eq!(Config::from_map(&env).unwrap().relay_auth_scheme, None);
+        env.insert("BUZZ_WEBHOOK_RELAY_AUTH_SCHEME".into(), "https".into());
+        assert_eq!(
+            Config::from_map(&env).unwrap().relay_auth_scheme,
+            Some(RelayScheme::Https)
+        );
+        env.insert("BUZZ_WEBHOOK_RELAY_PORT".into(), "8088".into());
+        assert_eq!(
+            Config::from_map(&env).unwrap_err(),
+            ConfigError::Invalid("BUZZ_WEBHOOK_RELAY_AUTH_SCHEME")
+        );
+        env.remove("BUZZ_WEBHOOK_RELAY_PORT");
+        env.insert("BUZZ_WEBHOOK_RELAY_SCHEME".into(), "https".into());
+        env.insert("BUZZ_WEBHOOK_RELAY_AUTH_SCHEME".into(), "http".into());
+        assert_eq!(
+            Config::from_map(&env).unwrap_err(),
+            ConfigError::Invalid("BUZZ_WEBHOOK_RELAY_AUTH_SCHEME")
+        );
+        env.insert("BUZZ_WEBHOOK_RELAY_AUTH_SCHEME".into(), "ftp".into());
+        assert_eq!(
+            Config::from_map(&env).unwrap_err(),
+            ConfigError::Invalid("BUZZ_WEBHOOK_RELAY_AUTH_SCHEME")
+        );
+    }
+
+    #[test]
+    fn private_address_can_be_overridden() {
+        let mut env = base();
+        env.insert("BUZZ_WEBHOOK_PRIVATE_ADDR".into(), "127.0.0.1:9091".into());
+        assert_eq!(
+            Config::from_map(&env).unwrap().private_addr.to_string(),
+            "127.0.0.1:9091"
+        );
+    }
+
+    #[test]
+    fn public_host_can_be_overridden() {
+        let mut env = base();
+        env.insert(
+            "BUZZ_WEBHOOK_PUBLIC_HOST".into(),
+            "hooks.example.org".into(),
+        );
+        assert_eq!(
+            Config::from_map(&env).unwrap().public_host.as_deref(),
+            Some("hooks.example.org")
+        );
+    }
+
+    #[test]
+    fn relay_websocket_address_requires_a_host_port_and_remote_signer() {
+        let key = "BUZZ_WEBHOOK_RELAY_WS_CONNECT_ADDR";
+        let mut env = base();
+        env.insert(key.into(), "relay.example.org:80".into());
+        assert_eq!(
+            Config::from_map(&env).unwrap_err(),
+            ConfigError::Invalid(key)
+        );
+        env.insert(
+            "BUZZ_WEBHOOK_SIGNER_URL".into(),
+            "https://custody.example.org".into(),
+        );
+        assert_eq!(
+            Config::from_map(&env)
+                .unwrap()
+                .relay_ws_connect_addr
+                .unwrap()
+                .as_str(),
+            "relay.example.org:80"
+        );
+        for addr in [
+            "relay.example.org",
+            "https://relay.example.org:80",
+            "relay.example.org:0",
+            "user@relay.example.org:80",
+        ] {
+            env.insert(key.into(), addr.into());
+            assert_eq!(
+                Config::from_map(&env).unwrap_err(),
+                ConfigError::Invalid(key)
+            );
+        }
     }
 
     #[test]
@@ -333,9 +475,11 @@ mod tests {
     fn invalid_values_are_rejected() {
         let cases = [
             ("BUZZ_WEBHOOK_LISTEN_ADDR", "not-an-addr"),
+            ("BUZZ_WEBHOOK_PRIVATE_ADDR", "not-an-addr"),
             ("BUZZ_WEBHOOK_SIGNING_KEY", "zz"),
             ("BUZZ_WEBHOOK_SECRET_KEYRING", "k1:short"),
             ("BUZZ_WEBHOOK_RELAY_SCHEME", "ftp"),
+            ("BUZZ_WEBHOOK_PUBLIC_HOST", "https://hooks.example.org"),
             ("BUZZ_WEBHOOK_MAX_BODY_BYTES", "0"),
             ("BUZZ_WEBHOOK_RETENTION_DAYS", "9999"),
             ("BUZZ_WEBHOOK_FORWARD_CONCURRENCY", "-1"),

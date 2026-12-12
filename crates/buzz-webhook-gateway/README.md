@@ -1,6 +1,6 @@
 # buzz-webhook-gateway
 
-Receives webhooks from providers (GitHub, PagerDuty),
+Receives webhooks from GitHub, PagerDuty, and internal services,
 verifies them, and delivers a message to the channel selected by the payload
 or to each channel whose subscription matches.
 
@@ -14,9 +14,11 @@ provider ──POST /v1/webhooks/{integration}──▶ intake: Host check, HMAC
                                            forwarder: sign and publish the message, reply or edit to the community relay
 ```
 
-The gateway serves webhook deliveries, owner configuration, Kubernetes probes
-(`/_liveness` and `/_readiness`), and Prometheus scrapes (`/metrics`) on port 8080 by default. Readiness returns HTTP 503 during shutdown or when
-PostgreSQL fails to respond within one second.
+The gateway serves webhook deliveries and owner configuration on port 8080 by default.
+Kubernetes probes (`/_liveness` and `/_readiness`) and Prometheus scrapes (`/metrics`)
+use the private listener on port 8081, configurable with `BUZZ_WEBHOOK_PRIVATE_ADDR`.
+Readiness returns HTTP 503 during shutdown or when PostgreSQL fails to respond within
+one second.
 
 On the owner API, `PUT /v1/integrations/{id}` replaces the complete set of CEL
 expressions. Send a new `operation_id`, a higher `revision`, and the desired
@@ -35,6 +37,12 @@ agent's latest kind-0 profile from the mapped relay. With a remote signer it aut
 as the source agent over WebSocket. With a local key it uses the HTTP `/query` endpoint. Apply the gateway
 migrations before enabling the route.
 
+If providers send to a shared hostname, set `BUZZ_WEBHOOK_PUBLIC_HOST` to that
+hostname, such as `hooks.example.org`, and route webhook POSTs there to the
+gateway. Intake requires that Host, and the owner API advertises it in
+`delivery_url` with `BUZZ_WEBHOOK_PUBLIC_SCHEME` (HTTPS by default). When the
+setting is absent, intake and delivery URLs use the integration's community host.
+
 The client provisions the source-agent directly with its hosted key service. It waits
 for relay acceptance of the signed kind-0 profile carrying
 `["t","buzz:integration-source"]`, then sets the delivery mode in the create request. The gateway ignores any delivery mode tag on older profiles.
@@ -48,7 +56,10 @@ establish individual ownership.
 
 The signed-in owner can list their configurations in this community with
 `GET /v1/integrations`. It returns `integrations` with `id`, `source_agent`,
-`provider`, and `delivery_url`, plus a `next` UUID or `null`. Pass the UUID as `?after=…` on the next
+`provider`, `delivery_url`, and `settings` with `revision` and `config`. The config
+includes delivery mode, group action and the four CEL expressions. It contains no
+signing secret. Pages fit within 64 KiB, and `settings` is `null` if a single
+configuration exceeds that limit. Pass the `next` UUID as `?after=…` on the next
 request and include it in the signed URL. Both listing and deletion verify current ownership with the relay.
 To delete one, sign an empty-body
 `POST /v1/integrations/{id}/delete`. The gateway removes the configuration and
@@ -81,7 +92,8 @@ Send only the operation ID, revision, and desired CEL expressions to
 GitHub registrations require a secret on creation. For PagerDuty, create the
 registration first and give PagerDuty the returned webhook URL. Once PagerDuty
 provides the secret, sign a separate `PUT /v1/integrations/{id}/secret` with
-the next revision. Use the same route for immediate rotation.
+the next revision. Internal services can supply a secret at registration or add
+it later through the same route. Use this route for immediate rotation.
 
 ```json
 {
@@ -103,6 +115,13 @@ binding. Direct user configuration currently supports individually owned agents.
 Each registration binds the source agent’s `agent_pubkey` to the individual’s `owner_pubkey`.
 Configure clients with the gateway’s external HTTPS origin. Use the same origin
 when signing requests to the owner API.
+
+For custody-backed relays behind an encrypted private transport, set
+`BUZZ_WEBHOOK_RELAY_WS_CONNECT_ADDR` to its trusted endpoint, such as
+`relay.internal.example.org:80`. The gateway uses plaintext WebSockets to
+that endpoint and keeps the public community URL for the Host header,
+identity assertion and NIP-42 proof. The private transport must encrypt
+and authenticate the connection between workloads.
 
 ## Run it locally
 
@@ -133,6 +152,13 @@ The forwarder posts to `{scheme}://{community_host}/events` by default.
 For local HTTP on an unprivileged port, set `BUZZ_WEBHOOK_RELAY_PORT` in the
 gateway and use the same port in `BUZZ_BIND_ADDR`, `RELAY_URL` and
 `BUZZ_RELAY_URL`. The integration's `community_host` remains `localhost`.
+
+`BUZZ_WEBHOOK_RELAY_SCHEME` selects the transport scheme (default `https`).
+When a private network carries HTTP to a relay whose public address is HTTPS,
+set `BUZZ_WEBHOOK_RELAY_SCHEME=http` and `BUZZ_WEBHOOK_RELAY_AUTH_SCHEME=https`.
+The latter controls signed relay addresses and defaults to the transport scheme.
+An HTTPS transport with HTTP authentication, or an HTTPS authentication override
+with `BUZZ_WEBHOOK_RELAY_PORT`, is rejected.
 
 ```bash
 (set -a && . ./.env && set +a && \
@@ -175,15 +201,16 @@ DATABASE_URL=$ADMIN_URL BUZZ_WEBHOOK_RUNTIME_DATABASE_ROLE=gateway_runtime \
 
 DATABASE_URL=$RUNTIME_URL \
 BUZZ_WEBHOOK_LISTEN_ADDR=127.0.0.1:8480 \
+BUZZ_WEBHOOK_PRIVATE_ADDR=127.0.0.1:8081 \
 BUZZ_WEBHOOK_SIGNING_KEY=$(cat $GW/gateway.sk) \
 BUZZ_WEBHOOK_SECRET_KEYRING="k1:$(cat $GW/keyring)" \
 BUZZ_WEBHOOK_MANAGEMENT_ORIGINS='{"https://gateway.example.org":"localhost"}' \
 BUZZ_WEBHOOK_RELAY_SCHEME=http BUZZ_WEBHOOK_PUBLIC_SCHEME=http RUST_LOG=info \
   nohup ./target/debug/buzz-webhook-gateway > $GW/gateway.log 2>&1 &
-sleep 2 && curl -s http://127.0.0.1:8480/_readiness
+sleep 2 && curl -s http://127.0.0.1:8081/_readiness
 ```
 
-The local example uses port 8480 for all gateway requests.
+The local example uses port 8480 for intake and management requests, and port 8081 for health and metrics.
 
 ### 5. Create a channel
 
@@ -254,8 +281,21 @@ For caller-selected routing, set `delivery_mode` to `caller_selects_channel`,
 `{"destination_channel_id":"d14c01c8-aa35-4e30-8c73-85ffe089f35a","message":"Build passed"}`
 queues one message with that channel's `h` tag. Subscriptions are ignored in
 this mode. A missing value, non-string, malformed UUID or nil UUID fails the
-delivery and records the error in its timeline. The relay checks posting
-permission when the gateway submits the message.
+delivery and records the error in its timeline. Before posting, the gateway
+checks whether the registered agent belongs to that channel. If absent, it
+submits a signed NIP-29 join request (kind 9021) as the agent. The relay's
+ordinary self-join and posting rules apply. A private channel therefore needs
+to invite the agent first.
+
+The gateway checks the relay's published kind-39002 roster before sending the post.
+The relay updates that roster separately from its membership table, so it can lag
+a join or removal. A private-channel self-join refusal retries within the delivery
+budget to allow an invitation to appear in the roster. Other explicit join refusals
+fail the message. A lost join
+acknowledgment or an unavailable roster read retries through the outbox with
+the same join timestamp. If the relay accepts the join and the agent is
+still absent, the next attempt uses a fresh join timestamp so the relay can
+apply the membership write. The post retains its own signing timestamp.
 
 Caller-selected routing requires a source-agent registration. In both routing modes,
 a registered integration publishes with its bound agent’s key. The person who
@@ -277,8 +317,15 @@ The gateway sends JSON POST requests relative to the configured directory:
 | Path | Request | Response |
 | --- | --- | --- |
 | `sign-message` | `agent_pubkey`, `channel_id`, Unix-seconds `created_at`, and `post: {content, operation_id}` | `post: {event_id, event_json}` where `event_json` is the serialized signed event |
+| `sign-join` | `agent_pubkey`, `channel_id`, Unix-seconds `created_at` | `event_id` and `event_json` for the signed NIP-29 join request |
 | `relay-assertion` | `agent_pubkey`, `community_url` (canonical WebSocket origin) | `assertion` containing the agent's NIP-FI bearer token |
 | `sign-relay-auth` | `agent_pubkey`, `community_url`, `challenge` | `event_id` and `event_json` for the signed NIP-42 challenge |
+
+For a missing membership, the gateway calls `sign-join`. The signed event must
+be an empty kind 9021 with the requested `created_at` and exactly one `h` tag
+naming the requested channel. A repeated request for the same agent, channel
+and timestamp must produce the same event ID. Remote custodians need this
+endpoint to support joining provider-selected destinations.
 
 The post carries a channel `h` tag and a `nonce` containing the operation UUID
 or its lowercase SHA-256 digest. Grouped replies also send `post.root_event_id`.
@@ -288,8 +335,10 @@ When present, either object also carries `message_data_json`. The signed event
 must contain exactly one `message-data` tag with that string. When the field is
 absent, the signed event must omit the tag.
 
-The gateway verifies the returned event and saves it before publication. A
-retry reuses that signed event. If its timestamp expires, the gateway checks
+The gateway verifies the returned event and measures its serialized WebSocket
+frame. Frames over 512 KiB fail the outbox row before the gateway saves or
+sends the event. For events within the limit, the gateway saves the signed
+event before publication and reuses it on retry. If its timestamp expires, the gateway checks
 the relay for its ID before requesting a fresh signature. The same agent
 authenticates the profile and subscription reads. Each gateway process shares one
 WebSocket per community and remote source agent across subscription updates,
@@ -301,7 +350,8 @@ uses NIP-42 alone, set `BUZZ_WEBHOOK_SIGNER_ASSERTIONS=false`.
 
 A remote-only deployment can omit `BUZZ_WEBHOOK_SIGNING_KEY`. When both are
 configured, the local key serves legacy registrations without a bound agent.
-A refusal by the remote custodian fails or retries the bound agent's request.
+An HTTP 413 from `sign-message` fails the outbox row on the first attempt.
+Transient custody failures such as HTTP 503 retry with backoff.
 
 ### 7. Send a webhook
 
@@ -449,6 +499,19 @@ PagerDuty integrations use `"provider":"pagerduty"`. Sign the body with
 `event.id`, and the event type is `event.event_type`, for example
 `incident.triggered`.
 
+Internal services use `"provider":"internal"`. Send `X-Internal-Signature: v1=<hex HMAC-SHA256>`,
+computed over the exact request body with the integration's secret. During rotation,
+the header can carry up to eight comma-separated `v1=<hex>` signatures.
+
+The only required JSON field is a top-level string `event_id`. Reuse it when retrying
+a delivery. Other fields are available to subscription filters and message expressions
+under `payload`, for example `payload.result`. The gateway sets `event.type` to
+`webhook` for all internal deliveries.
+
+```json
+{"event_id":"build-42","result":"passed"}
+```
+
 ## Limits
 
 - **Channel-owned subscriptions:** a posting identity must have fewer than 1,000
@@ -489,3 +552,11 @@ On relevant pushes to `main`, it publishes them together as
 includes the multi-architecture digest for pinning a deployment.
 
 The workflow also publishes a [Helm chart](../../deploy/charts/buzz-webhook-gateway/README.md) configured to use the image from the same commit.
+
+### Upgrade across the 64-bit advisory lock change
+
+Stop all gateway replicas that share the database before starting replicas with
+the new lock key. For Helm, scale the gateway to `replicaCount: 0`, wait for all
+gateway pods to exit, then upgrade the image and restore the replica count.
+Apply the same sequence when rolling back across this change. Admission,
+rotation, and deletion coordinate only when every replica uses the same key.
