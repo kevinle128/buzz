@@ -7,6 +7,8 @@
 
 /// Stdout access log: reads, auth attempts, and connection lifecycle.
 pub(crate) mod access;
+/// Live mention subscriptions: opt-in marker, request validation, NIP-11 descriptor.
+pub mod addressed;
 mod admission;
 mod build_info;
 #[cfg(test)]
@@ -35,6 +37,8 @@ pub mod api;
 pub mod app_sink;
 /// WebSocket audio relay for huddle voice channels.
 pub mod audio;
+/// Data backfill registration, automatic start, execution, and readiness.
+pub mod backfill;
 /// Operator-tunable concurrency caps, re-read from feature flags at runtime.
 pub mod concurrency_limits;
 /// Relay configuration from environment variables.
