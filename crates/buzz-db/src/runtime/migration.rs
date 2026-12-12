@@ -2976,6 +2976,18 @@ mod postgres_tests {
         run_migrations_through(&pool, 126)
             .await
             .expect("apply migrations through 0126");
+        // The fork retires the write fences after migration 0126, so the fence
+        // triggers still call functions that 0094 dropped. Drop the two on the
+        // seeded tables; the fence retirement migrations drop them with IF EXISTS.
+        for statement in [
+            "DROP TRIGGER IF EXISTS community_write_fence_subscriptions ON subscriptions",
+            "DROP TRIGGER IF EXISTS community_write_fence_delivery_log ON delivery_log",
+        ] {
+            sqlx::query(statement)
+                .execute(&pool)
+                .await
+                .expect("drop fence trigger");
+        }
         let community = uuid::Uuid::new_v4();
         for statement in [
             "INSERT INTO subscriptions (community_id, id, owner_pubkey) \
