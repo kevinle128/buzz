@@ -1,8 +1,7 @@
 name: Fork Upstream Sync
 
-# Merges block/buzz main into the fork's main every day, checks the merge,
-# pushes it, tags the next fork desktop release and starts MF Desktop Build.
-# A conflict, or a clean merge whose checks fail, opens one issue and reports
+# Merges block/buzz main into the fork's main every day, checks the merge and
+# pushes it. A conflict, or a clean merge whose checks fail, opens one issue and reports
 # it through Buzz instead, and nothing is pushed. Only the fork runs this.
 
 on:
@@ -11,11 +10,6 @@ on:
     - cron: "17 21 * * *"
   workflow_dispatch:
     inputs:
-      force_build:
-        description: "Release the fork head even when upstream has nothing new and the fork has no unreleased commit."
-        required: false
-        default: false
-        type: boolean
       test_fork_sha:
         description: "Test only: replay a merge from this fork commit (40-character SHA). A test run never pushes to main, tags or builds."
         required: false
@@ -53,13 +47,11 @@ jobs:
     # whole job 8 minutes (2026-11-11); this limit leaves room for a slow day.
     timeout-minutes: 30
     permissions:
-      # Creates release tags and test base branches through the API. The push
+      # Creates test base branches through the API. The push
       # to main uses SYNC_PUSH_TOKEN, because GITHUB_TOKEN cannot push a merge
       # that changes files under .github/workflows.
       contents: write
       issues: write
-      # Starts MF Desktop Build on the new tag.
-      actions: write
     steps:
       # A real run always merges into main and pushes HEAD:main, so it checks
       # out main. A test run checks out the commit it was started from, so it
@@ -121,7 +113,6 @@ jobs:
         id: merge
         if: steps.pause.outputs.paused != 'true'
         env:
-          FORCE_BUILD: ${{ inputs.force_build }}
           FORK_REPO: ${{ github.repository }}
           FORK_REF: ${{ steps.inputs.outputs.fork_ref }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -166,27 +157,9 @@ jobs:
           fi
           echo "range=${range}" >> "$GITHUB_OUTPUT"
 
-          if [[ "$TEST" != "true" ]]; then
-            # Any commit after the newest fork release tag on main is unreleased,
-            # including a merge that was pushed earlier and whose build failed.
-            last_tag="$(git describe --tags --abbrev=0 --match 'desktop-v*-mf.*' HEAD 2>/dev/null || true)"
-            if [[ -z "$last_tag" ]]; then
-              unreleased=1
-            else
-              unreleased="$(git rev-list --count "${last_tag}..HEAD")"
-            fi
-
-            if [[ "$count" == "0" && "$unreleased" == "0" && "$FORCE_BUILD" != "true" ]]; then
-              echo "No changes: upstream has nothing new and ${last_tag} is the fork head."
-              echo "changed=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-
-            if [[ "$count" == "0" ]]; then
-              echo "Upstream is already merged; releasing the fork head."
-              exit 0
-            fi
+          if [[ "$TEST" != "true" && "$count" == "0" ]]; then
+            echo "No changes: upstream has nothing new."
+            exit 0
           fi
 
           if git merge --no-edit "$upstream_ref"; then
@@ -545,16 +518,6 @@ jobs:
             gh issue close "$number" --comment "Resolved: a later sync merged upstream and pushed \`${MERGED_SHA:0:9}\` to main. Run: ${RUN_URL}"
           done
 
-      # MF Desktop Build reports its own result in Buzz.
-      - name: Tag the release and start the desktop build
-        id: release
-        if: steps.merge.outputs.changed == 'true' && steps.inputs.outputs.test != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          FORK_RELEASE_DISPATCH: "true"
-        run: scripts/fork-desktop-release-tag.sh "$(git rev-parse HEAD)"
-
       - name: Find failed stage
         id: stage
         if: ${{ failure() && steps.merge.outputs.conflict != 'true' && steps.checks.outputs.checks_failed != 'true' }}
@@ -562,13 +525,11 @@ jobs:
           MERGE: ${{ steps.merge.outcome }}
           CHECKS: ${{ steps.checks.outcome }}
           PUSH: ${{ steps.push.outcome }}
-          RELEASE: ${{ steps.release.outcome }}
         run: |
           stage=setup
           [[ "$MERGE" == "failure" ]] && stage=merge
           [[ "$CHECKS" == "failure" ]] && stage=checks
           [[ "$PUSH" == "failure" ]] && stage=push
-          [[ "$RELEASE" == "failure" ]] && stage=release
           echo "name=${stage}" >> "$GITHUB_OUTPUT"
 
       # A failed test run reports only in its own log.

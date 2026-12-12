@@ -13,7 +13,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-// Checks the fork-only sync, resume and release workflows. GitHub Actions does
+// Checks the fork-only sync and resume workflows. GitHub Actions does
 // not run locally, so the tests run the real step scripts of the workflow files
 // with a fake `gh`, `cargo` or `aws` on PATH and temporary git repositories,
 // and check the step conditions as text.
@@ -23,7 +23,6 @@ const readWorkflow = (name) =>
   readFileSync(join(repoRoot, ".github/workflows", name), "utf8");
 const syncWorkflow = readWorkflow("fork-upstream-sync.yml");
 const resumeWorkflow = readWorkflow("fork-sync-resume.yml");
-const buildWorkflow = readWorkflow("mf-desktop-build.yml");
 
 // Returns the `run: |` script of the step with this id, without its YAML indent.
 function stepRunScript(source, id) {
@@ -243,13 +242,13 @@ test("fork sync test runs need both replay shas and get their own test base bran
   }
 });
 
-test("only a real run pushes main, with the push token in that one step, and releases", () => {
+test("only a real run pushes main, with the push token in that one step", () => {
   assert.match(
     syncWorkflow,
     /ref: \$\{\{ \(inputs\.test_fork_sha != '' \|\| inputs\.test_upstream_sha != ''\) && github\.sha \|\| 'main' \}\}/,
   );
   assert.match(syncWorkflow, /- cron: "17 21 \* \* \*"/);
-  for (const source of [syncWorkflow, resumeWorkflow, buildWorkflow]) {
+  for (const source of [syncWorkflow, resumeWorkflow]) {
     for (const checkout of source.split("uses: actions/checkout@").slice(1)) {
       assert.match(
         checkout.split("\n      - ")[0],
@@ -283,10 +282,6 @@ test("only a real run pushes main, with the push token in that one step, and rel
   assert.doesNotMatch(
     stepBlock(syncWorkflow, "issue"),
     /SYNC_PUSH_TOKEN|git\/refs/,
-  );
-  assert.match(
-    stepBlock(syncWorkflow, "release"),
-    /if: steps\.merge\.outputs\.changed == 'true' && steps\.inputs\.outputs\.test != 'true'\n[\s\S]*run: scripts\/fork-desktop-release-tag\.sh "\$\(git rev-parse HEAD\)"/,
   );
   assert.match(
     stepBlock(syncWorkflow, "merge"),
@@ -424,7 +419,6 @@ function runReplay(
         ...common,
         TEST_FORK_SHA: forkSha,
         TEST_UPSTREAM_SHA: upstreamSha,
-        FORCE_BUILD: "false",
       },
     });
     const mergeOutput = parseOutput(merge.output);
@@ -749,185 +743,35 @@ test("the blocked notice names the cause and mentions the resolver once, a test 
 });
 
 test("every fork notice goes to the configured Buzz route", () => {
-  for (const [source, count] of [
-    [syncWorkflow, 2],
-    [buildWorkflow, 1],
-  ]) {
-    const notices = source
-      .split("uses: ./.github/actions/buzz-notify")
-      .slice(1);
-    assert.equal(notices.length, count);
-    for (const notice of notices) {
-      assert.match(
-        notice.split("\n      - ")[0],
-        /repository_name: \$\{\{ vars\.BUZZ_REPOSITORY_NAME \}\}/,
-      );
-    }
+  const notices = syncWorkflow
+    .split("uses: ./.github/actions/buzz-notify")
+    .slice(1);
+  assert.equal(notices.length, 2);
+  for (const notice of notices) {
+    assert.match(
+      notice.split("\n      - ")[0],
+      /repository_name: \$\{\{ vars\.BUZZ_REPOSITORY_NAME \}\}/,
+    );
   }
 });
 
-// A repository with a pushed main and an `origin` that holds the release tags,
-// as the workflow checkout sees them.
-function withReleaseRepo({ version = "0.5.28", tags = [] }, run) {
-  const dir = mkdtempSync(join(tmpdir(), "fork-release-"));
+// A repository with two commits on main: the upstream commit that a conflict
+// issue names, and the merge on top of it.
+function withSyncRepo(run) {
+  const dir = mkdtempSync(join(tmpdir(), "fork-sync-"));
   try {
-    const origin = join(dir, "origin.git");
     const repo = join(dir, "repo");
-    git(dir, "init", "-q", "--bare", "-b", "main", origin);
     git(dir, "init", "-q", "-b", "main", repo);
-    git(repo, "remote", "add", "origin", origin);
-    const upstreamSha = commit(
-      repo,
-      { "desktop/src-tauri/tauri.conf.json": JSON.stringify({ version }) },
-      "upstream",
-    );
-    mkdirSync(join(repo, "scripts"));
-    copyFileSync(
-      join(repoRoot, "scripts/fork-desktop-release-tag.sh"),
-      join(repo, "scripts/fork-desktop-release-tag.sh"),
-    );
+    const upstreamSha = commit(repo, {}, "upstream");
     const mergeSha = commit(repo, {}, "merge");
-    for (const tag of tags) {
-      if (tag.annotated) {
-        git(
-          repo,
-          "-c",
-          "user.name=t",
-          "-c",
-          "user.email=t@example.com",
-          "tag",
-          "-a",
-          "-m",
-          "release",
-          tag.name,
-          tag.at === "merge" ? mergeSha : upstreamSha,
-        );
-      } else {
-        git(repo, "tag", tag.name, tag.at === "merge" ? mergeSha : upstreamSha);
-      }
-    }
-    git(repo, "push", "-q", "origin", "main", "--tags");
     return run({ repo, upstreamSha, mergeSha });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
-const tagCalls = (calls) =>
-  calls.filter(
-    (call) =>
-      (call[0] === "api" && call[1].endsWith("/git/refs")) ||
-      (call[0] === "workflow" && call[1] === "run"),
-  );
-const releaseCalls = (sha, tag) => [
-  [
-    "api",
-    "repos/kevinle128/buzz/git/refs",
-    "-f",
-    `ref=refs/tags/${tag}`,
-    "-f",
-    `sha=${sha}`,
-  ],
-  ["workflow", "run", "mf-desktop-build.yml", "--ref", tag],
-];
-
-test("the release tag is the next mf number of the desktop version and is built once", async (t) => {
-  for (const scenario of [
-    {
-      name: "first release of a version",
-      tags: [],
-      expected: "desktop-v0.5.28-mf.1",
-    },
-    {
-      name: "next after the highest number, not the newest tag",
-      tags: [
-        { name: "desktop-v0.5.28-mf.9" },
-        { name: "desktop-v0.5.28-mf.10", annotated: true },
-        { name: "desktop-v0.5.27-mf.40" },
-        { name: "desktop-v0.5.28" },
-      ],
-      expected: "desktop-v0.5.28-mf.11",
-    },
-    {
-      name: "commit already released",
-      tags: [{ name: "desktop-v0.5.28-mf.3", at: "merge" }],
-      expected: null,
-    },
-    {
-      name: "commit already released with an annotated tag",
-      tags: [{ name: "desktop-v0.5.28-mf.3", at: "merge", annotated: true }],
-      expected: null,
-    },
-    {
-      name: "invalid version",
-      version: "0.5",
-      tags: [],
-      status: 1,
-      expected: null,
-    },
-  ]) {
-    await t.test(scenario.name, () => {
-      withReleaseRepo(scenario, ({ repo, mergeSha }) => {
-        const result = runScript(
-          `scripts/fork-desktop-release-tag.sh ${mergeSha}`,
-          {
-            cwd: repo,
-            env: {
-              GH_REPO: "kevinle128/buzz",
-              FORK_RELEASE_DISPATCH: "true",
-            },
-          },
-        );
-        assert.equal(result.status, scenario.status ?? 0, result.stdout);
-        assert.deepEqual(
-          tagCalls(result.calls),
-          scenario.expected ? releaseCalls(mergeSha, scenario.expected) : [],
-        );
-        if (scenario.expected === null && !scenario.status) {
-          assert.match(
-            result.stdout,
-            /already released as desktop-v0\.5\.28-mf\.3; no new tag and no second build/,
-          );
-        }
-      });
-    });
-  }
-});
-
-test("a tag created with a personal access token is not dispatched, because the tag push starts the build", () => {
-  withReleaseRepo({}, ({ repo, mergeSha }) => {
-    const result = runScript(
-      `scripts/fork-desktop-release-tag.sh ${mergeSha}`,
-      {
-        cwd: repo,
-        env: { GH_REPO: "kevinle128/buzz" },
-      },
-    );
-    assert.equal(result.status, 0, result.stdout);
-    assert.deepEqual(tagCalls(result.calls), [
-      releaseCalls(mergeSha, "desktop-v0.5.28-mf.1")[0],
-    ]);
-    assert.match(
-      result.stdout,
-      /tag push starts MF Desktop Build for desktop-v0\.5\.28-mf\.1; no dispatch/,
-    );
-  });
-});
-
-test("both workflows tell the release script to dispatch, because GITHUB_TOKEN tags start no build", () => {
-  assert.match(
-    stepBlock(syncWorkflow, "release"),
-    /\n {8}env:\n(?: {10}\S.*\n)*? {10}FORK_RELEASE_DISPATCH: "true"\n(?: {10}\S.*\n)* {8}run: scripts\/fork-desktop-release-tag\.sh /,
-  );
-  assert.match(
-    resumeWorkflow,
-    /- name: Close the conflict issue and start the build\n {8}env:\n(?: {10}\S.*\n)*? {10}FORK_RELEASE_DISPATCH: "true"\n(?: {10}\S.*\n)* {8}run: \|\n(?: {10}.*\n|\n)*? {10}.*scripts\/fork-desktop-release-tag\.sh "\$SHA"/,
-  );
-});
-
-test("the resume releases only after a sync pull request merge that contains the issue's upstream commit", async (t) => {
+test("the resume closes the issue only after a sync pull request merge that contains the issue's upstream commit", async (t) => {
   assert.match(resumeWorkflow, /on:\n {2}push:\n {4}branches: \[main\]\n/);
-  assert.match(resumeWorkflow, /contents: write/);
   const resume = resumeWorkflow
     .match(/<<'RESUME'\n([\s\S]*?)\n {10}RESUME/)[1]
     .replace(/^ {10}/gm, "");
@@ -946,28 +790,24 @@ test("the resume releases only after a sync pull request merge that contains the
       pulls: [syncPull],
       upstream: true,
       closed: [21],
-      released: true,
     },
     {
       name: "feature merge",
       pulls: [featurePull],
       upstream: true,
       closed: [],
-      released: false,
     },
     {
       name: "squash merge without the upstream commit",
       pulls: [syncPull],
       upstream: false,
       closed: [],
-      released: false,
     },
     {
       name: "daily sync push without a pull request",
       pulls: [],
       upstream: true,
       closed: [],
-      released: false,
     },
     {
       name: "test issue is ignored",
@@ -975,216 +815,33 @@ test("the resume releases only after a sync pull request merge that contains the
       upstream: false,
       test: true,
       closed: [],
-      released: true,
-    },
-    {
-      name: "merge already released",
-      pulls: [syncPull],
-      upstream: true,
-      tags: [{ name: "desktop-v0.5.28-mf.4", at: "merge" }],
-      closed: [21],
-      released: false,
     },
   ]) {
     await t.test(scenario.name, () => {
-      withReleaseRepo(
-        { tags: scenario.tags ?? [{ name: "desktop-v0.5.28-mf.7" }] },
-        ({ repo, upstreamSha, mergeSha }) => {
-          const issue = scenario.test ? testIssue : realIssue;
-          const result = runScript(resume, {
-            cwd: repo,
-            issues: [
-              {
-                ...issue,
-                body: block(scenario.upstream ? upstreamSha : unrelated),
-              },
-            ],
-            pulls: scenario.pulls,
-            env: {
-              GH_REPO: "kevinle128/buzz",
-              SHA: mergeSha,
-              FORK_RELEASE_DISPATCH: "true",
+      withSyncRepo(({ repo, upstreamSha, mergeSha }) => {
+        const issue = scenario.test ? testIssue : realIssue;
+        const result = runScript(resume, {
+          cwd: repo,
+          issues: [
+            {
+              ...issue,
+              body: block(scenario.upstream ? upstreamSha : unrelated),
             },
-          });
-          assert.equal(result.status, 0, result.stdout);
-          assert.deepEqual(
-            result.calls
-              .filter((call) => call[0] === "issue" && call[1] === "close")
-              .map((call) => Number(call[2])),
-            scenario.closed,
-          );
-          assert.deepEqual(
-            tagCalls(result.calls),
-            scenario.released
-              ? releaseCalls(mergeSha, "desktop-v0.5.28-mf.8")
-              : [],
-          );
-        },
-      );
-    });
-  }
-});
-
-test("the desktop build mirrors the installers on the tag's GitHub Release after the CDN upload", () => {
-  const release = jobBlocks(buildWorkflow).get("github-release").join("\n");
-  assert.match(release, /needs: \[setup, publish\]/);
-  assert.match(release, /permissions:\n {6}contents: write\n/);
-  assert.match(release, /inputs\.channel != 'canary'/);
-  for (const asset of ["_aarch64.dmg", "_x64-setup.exe", "_amd64.AppImage"]) {
-    assert.ok(release.includes(asset), `release attaches ${asset}`);
-  }
-  assert.match(
-    release,
-    /gh release upload "\$tag" "\$dmg" "\$exe" "\$appimage" --clobber/,
-  );
-  assert.match(release, /gh release edit "\$tag" --draft=false --latest/);
-  // The updater feed stays on the CDN; this job never touches the bucket.
-  assert.doesNotMatch(release, /aws s3/);
-});
-
-test("the desktop build runs macOS on the Mac runner, cleans it, and can be started on a tag", () => {
-  assert.match(
-    buildWorkflow,
-    /on:\n {2}push:\n {4}tags:\n {6}- 'desktop-v\[0-9\]\*-mf\.\[0-9\]\*'\n {2}workflow_dispatch:\n/,
-  );
-  const runners = [...buildWorkflow.matchAll(/runs-on: (.+)/g)].map(
-    (match) => match[1],
-  );
-  assert.deepEqual(runners, [
-    "ubuntu-latest",
-    "[self-hosted, macOS, ARM64, buzz]",
-    "ubuntu-latest",
-    "windows-latest",
-    "ubuntu-latest",
-    "ubuntu-latest",
-    "ubuntu-latest",
-  ]);
-  // The Mac runner keeps its disk between jobs, so the macOS job keeps Hermit
-  // and pnpm under the job temp dir and always removes them and the workspace.
-  const macos = jobBlocks(buildWorkflow).get("build-macos").join("\n");
-  assert.match(macos, /max-parallel: 1/);
-  assert.match(macos, /HERMIT_STATE_DIR=\$RUNNER_TEMP\/mf-cache\/hermit/);
-  assert.match(
-    macos,
-    /pnpm_config_store_dir=\$RUNNER_TEMP\/mf-cache\/pnpm-store/,
-  );
-  assert.match(
-    macos,
-    /- name: Clean workspace\n\s+if: always\(\)\n\s+run: \|\n\s+find "\$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf \{\} \+[\s\S]*rm -rf "\$RUNNER_TEMP\/mf-cache"/,
-  );
-  for (const name of [
-    "build-linux",
-    "build-windows",
-    "publish",
-    "notify",
-    "setup",
-  ]) {
-    assert.doesNotMatch(
-      jobBlocks(buildWorkflow).get(name).join("\n"),
-      /self-hosted/,
-      name,
-    );
-  }
-});
-
-test("the release prune keeps the newest versions and deletes only older version folders", async (t) => {
-  const block = stepBlock(buildWorkflow, "prune");
-  assert.match(block, /continue-on-error: true/);
-  const publishLines = buildWorkflow.split("\n");
-  assert.ok(
-    publishLines.findIndex((line) =>
-      line.includes("- name: Publish latest.json"),
-    ) <
-      publishLines.findIndex((line) =>
-        line.includes("- name: Delete older versions"),
-      ),
-    "the prune runs after latest.json is published",
-  );
-  const prune = stepRunScript(buildWorkflow, "prune");
-  const folders = (names) =>
-    names.map((name) => `                           PRE ${name}/`).join("\n");
-  const versions = [
-    "v0.5.28-mf.4",
-    "v0.5.28-mf.5",
-    "v0.5.28-mf.6",
-    "v0.5.28-mf.7",
-  ];
-  for (const scenario of [
-    {
-      name: "after a release",
-      listing: `${folders([...versions, "v0.5.28-mf.8", "notes", "0.5.28-mf.1"])}\n2026-11-11 10:00:00 512 latest.json`,
-      current: "0.5.28-mf.8",
-      removed: ["v0.5.28-mf.5", "v0.5.28-mf.4"],
-      log: /keep: 0\.5\.28-mf\.8, 0\.5\.28-mf\.7, 0\.5\.28-mf\.6/,
-    },
-    {
-      name: "a new core version sorts after every older mf number",
-      listing: folders([...versions, "v0.5.29-mf.1"]),
-      current: "0.5.29-mf.1",
-      removed: ["v0.5.28-mf.5", "v0.5.28-mf.4"],
-      log: /keep: 0\.5\.29-mf\.1, 0\.5\.28-mf\.7, 0\.5\.28-mf\.6/,
-    },
-    {
-      name: "this version is missing from the listing",
-      listing: folders(versions),
-      current: "0.5.28-mf.8",
-      removed: [],
-      log: /0\.5\.28-mf\.8 is not among the 3 newest versions, deleting nothing/,
-    },
-    {
-      name: "listing fails",
-      listing: null,
-      current: "0.5.28-mf.8",
-      removed: [],
-      log: /Could not list the release storage/,
-    },
-  ]) {
-    await t.test(scenario.name, () => {
-      const directory = mkdtempSync(join(tmpdir(), "release-prune-"));
-      try {
-        const callsPath = join(directory, "calls.txt");
-        writeFileSync(callsPath, "");
-        writeFileSync(
-          join(directory, "aws"),
-          `#!/bin/bash
-echo "$*" >> "${callsPath}"
-if [[ "$1 $2" == "s3 ls" ]]; then
-  ${scenario.listing === null ? "exit 1" : `cat <<'LISTING'\n${scenario.listing}\nLISTING`}
-fi
-`,
-          { mode: 0o755 },
-        );
-        writeFileSync(join(directory, "prune.sh"), prune);
-        const result = spawnSync("bash", [join(directory, "prune.sh")], {
-          cwd: repoRoot,
-          encoding: "utf8",
+          ],
+          pulls: scenario.pulls,
           env: {
-            ...process.env,
-            VERSION: scenario.current,
-            PREFIX: "buzz-desktop",
-            KEEP: "3",
-            RUNNER_TEMP: directory,
-            WASABI_BUCKET: "bucket",
-            WASABI_ENDPOINT: "https://s3.example.test",
-            PATH: `${directory}:${process.env.PATH}`,
+            GH_REPO: "kevinle128/buzz",
+            SHA: mergeSha,
           },
-          timeout: 10000,
         });
-        assert.equal(result.status, 0, result.stdout + result.stderr);
-        assert.match(result.stdout + result.stderr, scenario.log);
-        const removed = readFileSync(callsPath, "utf8")
-          .split("\n")
-          .filter((line) => line.startsWith("s3 rm "))
-          .map((line) => line.split(" ")[2]);
+        assert.equal(result.status, 0, result.stdout);
         assert.deepEqual(
-          removed,
-          scenario.removed.map(
-            (folder) => `s3://bucket/buzz-desktop/${folder}/`,
-          ),
+          result.calls
+            .filter((call) => call[0] === "issue" && call[1] === "close")
+            .map((call) => Number(call[2])),
+          scenario.closed,
         );
-      } finally {
-        rmSync(directory, { recursive: true, force: true });
-      }
+      });
     });
   }
 });

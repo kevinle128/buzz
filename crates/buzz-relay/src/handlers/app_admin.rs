@@ -484,6 +484,7 @@ mod postgres_tests {
             pubkey: keys.public_key(),
             scopes: vec![Scope::AdminUsers],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         }
     }
 
@@ -644,6 +645,7 @@ mod postgres_tests {
             IngestError::Internal(message) => panic!("internal error: {message}"),
             IngestError::Ban { .. } => panic!("member must be rejected, not refused as banned"),
             IngestError::NipFiDenied(_) => panic!("member must be rejected, not NIP-FI denied"),
+            IngestError::Migration(_) => panic!("member must be rejected, not held by a migration"),
         }
         let apps = state
             .db
